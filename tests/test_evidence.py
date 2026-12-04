@@ -202,7 +202,12 @@ def test_a_failed_capture_puts_its_error_on_one_short_line_of_the_diff() -> None
     assert status.startswith("+status: none (ReadError: line line ") and len(status) < 230
 
 
-def test_deeply_nested_json_falls_back_to_the_text() -> None:
+def test_deeply_nested_json_falls_back_to_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Parsing it here, with the runner's unlimited stack, would take the whole runner down.
+    def refuse(*_: object, **__: object) -> None:
+        raise AssertionError("deeply nested JSON reached the parser")
+
+    monkeypatch.setattr(json, "loads", refuse)
     raw = b"[" * 100_000 + b"]" * 100_000
     text, cut = normalize("application/json", raw)
     assert cut and text.startswith("[[[") and f"of {len(raw):,} bytes]" in text
@@ -210,11 +215,13 @@ def test_deeply_nested_json_falls_back_to_the_text() -> None:
 
 def test_deep_json_never_reaches_the_parser_even_with_an_unlimited_stack() -> None:
     # With no stack limit, as on GitHub's runners, Python 3.14 recurses through any depth and
-    # takes gigabytes before the kernel kills the whole run.
+    # takes gigabytes before the kernel kills the whole run; the address-space cap keeps a
+    # regression to a failed test.
     code = (
         "import resource\n"
         "inf = resource.RLIM_INFINITY\n"
         "resource.setrlimit(resource.RLIMIT_STACK, (inf, inf))\n"
+        "resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))\n"
         "from specster.evidence import normalize\n"
         "normalize('application/json', b'[' * 100_000 + b']' * 100_000)\n"
     )
