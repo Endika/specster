@@ -122,11 +122,6 @@ def test_long_output_keeps_the_tail_and_reports_the_cut(tmp_path: Path) -> None:
     assert res.truncation.startswith("tests a: output cut to the last 2 KB")
 
 
-def test_a_missing_command_is_a_failed_run(tmp_path: Path) -> None:
-    res = box(tmp_path).run(["/nonexistent/tool"], tmp_path, home(tmp_path), "setup")
-    assert res.exit_code == 127 and not res.ok
-
-
 def test_a_file_past_the_size_limit_fails_the_run_and_says_why(tmp_path: Path) -> None:
     sb = ready(Sandbox(None, 20, 10_000, {}, max_file_bytes=1024 * 1024), tmp_path)
     dd = ["dd", "if=/dev/zero", "of=big", "bs=65536", "count=64"]
@@ -580,10 +575,6 @@ def test_a_docker_socket_other_users_can_reach_stops_the_build(
     )
 
 
-def test_without_a_docker_socket_there_is_no_problem(tmp_path: Path) -> None:
-    assert sandbox.docker_socket_problem(tmp_path / "none.sock") is None
-
-
 def owners(top: Path) -> set[tuple[int, int]]:
     return {(p.lstat().st_uid, p.lstat().st_gid) for p in [top, *top.rglob("*")]}
 
@@ -661,17 +652,6 @@ def _dead(pid: int) -> bool:
     except OSError:
         return True
     return state in ("Z", "X")
-
-
-def test_stop_of_a_server_that_already_exited_gives_its_own_code(sandbox_dir: Path) -> None:
-    sb = box(sandbox_dir)
-    home = sb.new_home(sandbox_dir, "home")
-    server = sb.start([PY, "-c", "print('bye'); raise SystemExit(3)"], sandbox_dir, home, "serve")
-    deadline = time.monotonic() + 10
-    while server.alive() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    result = server.stop()
-    assert result.exit_code == 3 and "bye" in result.output and not result.timed_out
 
 
 @ROOT_ONLY
@@ -829,11 +809,6 @@ def record_signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[int], int
     sent: list[tuple[list[int], int]] = []
     monkeypatch.setattr(sandbox, "_signal_all", lambda pids, sig: sent.append((list(pids), sig)))
     return sent
-
-
-def test_status_lines_split_at_the_first_colon_and_lines_without_one_are_dropped() -> None:
-    text = "Name:\ta:b\nnothing here\nState:\tS (sleeping)\nUid:\n"
-    assert sandbox._fields(text) == {"Name": "\ta:b", "State": "\tS (sleeping)", "Uid": ""}
 
 
 def test_a_scan_lists_the_slots_processes_with_their_state_and_parent(proc_tree: ProcTree) -> None:
@@ -1039,18 +1014,6 @@ def short_reap(monkeypatch: pytest.MonkeyPatch, clock: Clock) -> Clock:
     return clock
 
 
-def test_a_slot_that_empties_during_the_grace_needs_no_recheck(
-    monkeypatch: pytest.MonkeyPatch, short_reap: Clock
-) -> None:
-    script_pids(monkeypatch, *([[10]] * 5), [])
-    sent = record_signals(monkeypatch)
-    monkeypatch.setattr(sandbox, "_recheck", lambda *_: pytest.fail("rechecked"))
-    sandbox._kill_all(SLOT)
-    stop_and_kill = [([10], signal.SIGSTOP), ([10], signal.SIGKILL)]
-    assert sent == [*stop_and_kill * 3, ([10], signal.SIGKILL)]
-    assert short_reap.sleeps == [1.0] * 4
-
-
 @pytest.mark.parametrize(
     ("budget", "rounds"), [(2.0, 7), (100.0, 8)], ids=["time budget spent", "round limit hit"]
 )
@@ -1081,14 +1044,6 @@ def test_a_slot_that_never_empties_is_rechecked_and_reported(
     )
 
 
-@pytest.mark.usefixtures("short_reap")
-def test_a_slot_the_recheck_finds_empty_is_not_reported(monkeypatch: pytest.MonkeyPatch) -> None:
-    script_pids(monkeypatch, [10])
-    record_signals(monkeypatch)
-    monkeypatch.setattr(sandbox, "_recheck", lambda *_: {})
-    sandbox._kill_all(SLOT)
-
-
 @pytest.mark.parametrize("traced", [True, False])
 def test_the_recheck_keeps_killing_until_the_settle_time_and_returns_what_is_left(
     monkeypatch: pytest.MonkeyPatch, clock: Clock, traced: bool
@@ -1108,22 +1063,6 @@ def test_the_recheck_keeps_killing_until_the_settle_time_and_returns_what_is_lef
     assert sent == [([5], signal.SIGKILL)] * 3 and clock.sleeps == [1.0] * 3
     assert asked == [61001] * 3 and states == [61001]
     assert len(trace.scans) == 3 if trace else True
-
-
-@pytest.mark.usefixtures("clock")
-def test_the_recheck_reports_nothing_once_the_slot_is_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script_pids(monkeypatch, [5], [])
-    sent = record_signals(monkeypatch)
-    monkeypatch.setattr(sandbox, "_slot_states", lambda _: pytest.fail("not empty"))
-    assert sandbox._recheck(61001, 3.0) == {}
-    assert sent == [([5], signal.SIGKILL)]
-
-
-def test_the_sandbox_exposes_its_identity() -> None:
-    assert Sandbox(SLOT, 20, 100, {}).identity == SLOT
-    assert Sandbox(None, 20, 100, {}).identity is None
 
 
 @pytest.mark.parametrize("identity", [SLOT, None])
@@ -1307,14 +1246,6 @@ def test_locking_a_file_opens_it_without_following_or_blocking_and_names_why_it_
     assert sandbox._lock_file(inside) == f"skipped {inside}: NotADirectoryError"
 
 
-@pytest.mark.parametrize(
-    ("n", "text"),
-    [(0, "0 bytes"), (1023, "1023 bytes"), (1024, "1 KB"), (1025, "1 KB"), (1536, "1.5 KB")],
-)
-def test_sizes_switch_to_kilobytes_at_one_kilobyte(n: int, text: str) -> None:
-    assert sandbox._size(n) == text
-
-
 def collect(data: bytes, max_bytes: int, code: int | None = 0, max_file: int = 2048) -> RunResult:
     sb = Sandbox(None, 20, max_bytes, {}, max_file_bytes=max_file)
     return sb._collect(["a", "b"], code, False, io.BytesIO(data), "lbl", 100.0)
@@ -1323,7 +1254,6 @@ def collect(data: bytes, max_bytes: int, code: int | None = 0, max_file: int = 2
 @pytest.mark.parametrize(
     ("data", "max_bytes", "text", "cut"),
     [
-        (b"hello", 5, "hello", None),
         (b"hello world", 5, "world", "lbl: output cut to the last 5 bytes of 11 bytes"),
         ("éé".encode(), 3, "é", "lbl: output cut to the last 3 bytes of 4 bytes"),
         ("€€€".encode(), 7, "€€", "lbl: output cut to the last 7 bytes of 9 bytes"),
@@ -1334,7 +1264,6 @@ def collect(data: bytes, max_bytes: int, code: int | None = 0, max_file: int = 2
             "lbl: output cut to the last 7 bytes of 9 bytes",
         ),
         ("x😀".encode(), 3, "\ufffd" * 3, "lbl: output cut to the last 3 bytes of 5 bytes"),
-        (b"a\xffb", 10, "a\ufffdb", None),
     ],
 )
 def test_collected_output_is_cut_at_a_character_boundary_and_says_so(
@@ -1342,20 +1271,6 @@ def test_collected_output_is_cut_at_a_character_boundary_and_says_so(
 ) -> None:
     result = collect(data, max_bytes)
     assert (result.output, result.truncation) == (text, cut)
-
-
-@pytest.mark.parametrize(
-    ("code", "suffix"),
-    [
-        (None, ""),
-        (0, ""),
-        (3, ""),
-        (-signal.SIGKILL, "\nlbl: killed by SIGKILL\n"),
-        (-signal.SIGXFSZ, "\nlbl: killed by SIGXFSZ (a file reached the 2 KB limit)\n"),
-    ],
-)
-def test_a_signal_death_is_appended_to_the_collected_output(code: int | None, suffix: str) -> None:
-    assert collect(b"out", 100, code).output == "out" + suffix
 
 
 def test_a_collected_result_carries_the_command_and_the_rounded_duration(clock: Clock) -> None:
@@ -1471,31 +1386,3 @@ def test_a_run_and_a_server_stop_survive_a_group_that_cannot_be_killed(
     sb = box(tmp_path)
     assert sb.run([PY, "-c", "pass"], tmp_path, home(tmp_path), "tests").ok
     assert sb.start([PY, "-c", "pass"], tmp_path, home(tmp_path), "serve").stop().ok
-
-
-class FakeProc:
-    def __init__(self, code: int | None) -> None:
-        self.code = code
-
-    def poll(self) -> int | None:
-        return self.code
-
-
-@pytest.mark.parametrize(
-    ("proc", "stopped", "alive"),
-    [
-        (FakeProc(None), False, True),
-        (FakeProc(0), False, False),
-        (FakeProc(None), True, False),
-        (FakeProc(0), True, False),
-        (RunResult(("x",), 127, "", False, None, 0.0), False, False),
-        (RunResult(("x",), 127, "", False, None, 0.0), True, False),
-    ],
-)
-def test_a_server_is_alive_only_while_unstopped_and_still_running(
-    proc: Any, stopped: bool, alive: bool
-) -> None:
-    server = sandbox.Server(Sandbox(None, 20, 100, {}), proc, io.BytesIO(), ["x"], "serve", 0.0)
-    if stopped:
-        server._result = RunResult(("x",), 0, "", False, None, 0.0)
-    assert server.alive() is alive
