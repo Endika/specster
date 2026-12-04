@@ -30,6 +30,7 @@ packages = ["src/specster"]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["mutants"]
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -54,14 +55,21 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers --strict-config -m 'not eval and not browser'"
+addopts = "-q --block-network --strict-markers --strict-config -m 'not eval and not browser'"
 markers = [
     "eval: calls real models; run explicitly with -m eval",
     "browser: installs Playwright and Chromium over the network, as root; run with -m browser",
 ]
 
+[tool.mutmut]
+source_paths = ["src/specster/"]
+also_copy = ["tests/", "evals/", "Dockerfile", "README.md", ".github/", "action.yml", "docs/", "assets/"]
+disable_mutation_types = ["string.lower", "string.upper"]
+timeout_multiplier = 3.0
+
 [dependency-groups]
 dev = [
+    "mutmut==3.10.0",
     "mypy>=2.3.1",
     "pytest>=9.1.1",
     "pytest-recording>=0.13.4",
