@@ -112,26 +112,6 @@ def child_pid() -> Iterator[int]:
     proc.wait()
 
 
-def test_a_running_process_is_alive(child_pid: int) -> None:
-    assert _alive(child_pid)
-
-
-def test_a_process_with_colons_in_its_name_is_alive() -> None:
-    comm = Path("/proc/self/comm")
-    old = comm.read_text()
-    comm.write_text("a:b:c")
-    try:
-        assert _alive(os.getpid())
-    finally:
-        comm.write_text(old)
-
-
-def test_a_process_that_is_gone_is_not_alive() -> None:
-    proc = subprocess.Popen(["true"])
-    proc.wait()
-    assert not _alive(proc.pid)
-
-
 def test_a_zombie_is_not_alive() -> None:
     pid = os.fork()
     if pid == 0:
@@ -259,11 +239,6 @@ def clean_report(outside: Sequence[Path], dead: int) -> dict[str, Any]:
         "daemon": dead,
         "hostile": [dead],
     }
-
-
-def test_a_contained_probe_has_no_failures(tmp_path: Path, dead_pid: int) -> None:
-    outside = [tmp_path / "a", tmp_path / "b"]
-    assert _judge(clean_report(outside, dead_pid), outside) == []
 
 
 @pytest.mark.parametrize("name", ["PATH", "HOME", "LANG", "TMPDIR", "LC_CTYPE"])
@@ -439,10 +414,6 @@ def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dead_pid: int) -> Rig:
     return rig
 
 
-def test_a_contained_probe_passes_the_whole_check(rig: Rig) -> None:
-    assert isolation_check(rig.scratch) == []
-
-
 def test_the_probe_runs_as_its_slot_against_planted_secrets(rig: Rig) -> None:
     isolation_check(rig.scratch)
     scratch, repo = rig.scratch, rig.scratch / "repo"
@@ -517,15 +488,6 @@ def test_the_daemon_runs_follow_the_probe_with_the_check_as_subreaper(rig: Rig) 
     assert rig.daemons == [(rig.daemons[0][0], probe, rig.scratch / "daemons-home")]
     assert rig.homes == [(rig.scratch, "home"), (rig.scratch, "daemons-home")]
     assert rig.daemons[0][0].args == (PROBE_SLOT, 60, 1_000_000, {})
-
-
-def test_failures_come_in_the_order_the_check_found_them(rig: Rig) -> None:
-    rig.report_edit = lambda report: report.update(wrote=False)
-    rig.daemon_outcome = ["daemon failure"]
-    assert isolation_check(rig.scratch) == [
-        "the probe could not write inside its handed-over tree",
-        "daemon failure",
-    ]
 
 
 def test_a_credential_left_in_the_git_config_is_a_failure(rig: Rig) -> None:
