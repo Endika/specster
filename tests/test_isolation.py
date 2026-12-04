@@ -172,9 +172,10 @@ def test_subreaper_sets_the_flag_on_this_process(monkeypatch: pytest.MonkeyPatch
 def test_subreaper_reports_why_prctl_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ctypes, "CDLL", lambda _name, **_kw: FakeLibc(-1))
     monkeypatch.setattr(ctypes, "get_errno", lambda: 22)
-    with pytest.raises(OSError, match="prctl\\(PR_SET_CHILD_SUBREAPER\\) failed") as raised:
+    with pytest.raises(OSError) as raised:
         subreaper(True)
     assert raised.value.errno == 22
+    assert raised.value.strerror == "prctl(PR_SET_CHILD_SUBREAPER) failed"
 
 
 class FakeRunner:
