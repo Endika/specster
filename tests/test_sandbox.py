@@ -874,6 +874,8 @@ def test_a_status_is_the_parsed_file_or_none_for_a_process_that_is_gone(
         ({"SigPnd": "0000000000000100", "ShdPnd": "0000000000000001"}, True),
         ({"SigPnd": "1ff"}, True),
         ({"SigPnd": "ff"}, False),
+        ({"ShdPnd": "1ff"}, True),
+        ({"ShdPnd": "ff"}, False),
         ({"SigPnd": "0000000000000080", "ShdPnd": "0000000000000200"}, False),
         ({"SigPnd": "400"}, False),
         ({"SigPnd": "", "ShdPnd": " "}, False),
@@ -1469,3 +1471,31 @@ def test_a_run_and_a_server_stop_survive_a_group_that_cannot_be_killed(
     sb = box(tmp_path)
     assert sb.run([PY, "-c", "pass"], tmp_path, home(tmp_path), "tests").ok
     assert sb.start([PY, "-c", "pass"], tmp_path, home(tmp_path), "serve").stop().ok
+
+
+class FakeProc:
+    def __init__(self, code: int | None) -> None:
+        self.code = code
+
+    def poll(self) -> int | None:
+        return self.code
+
+
+@pytest.mark.parametrize(
+    ("proc", "stopped", "alive"),
+    [
+        (FakeProc(None), False, True),
+        (FakeProc(0), False, False),
+        (FakeProc(None), True, False),
+        (FakeProc(0), True, False),
+        (RunResult(("x",), 127, "", False, None, 0.0), False, False),
+        (RunResult(("x",), 127, "", False, None, 0.0), True, False),
+    ],
+)
+def test_a_server_is_alive_only_while_unstopped_and_still_running(
+    proc: Any, stopped: bool, alive: bool
+) -> None:
+    server = sandbox.Server(Sandbox(None, 20, 100, {}), proc, io.BytesIO(), ["x"], "serve", 0.0)
+    if stopped:
+        server._result = RunResult(("x",), 0, "", False, None, 0.0)
+    assert server.alive() is alive

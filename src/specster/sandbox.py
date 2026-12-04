@@ -435,7 +435,9 @@ class Sandbox:
         cut = None
         if total > keep:
             # Drop a multi-byte character split by the cut instead of decoding it into U+FFFD.
-            lead = next((i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80), 0)
+            # With no lead byte in the first four, None and 0 both slice from the start.
+            heads = (i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80)
+            lead = next(heads, 0)  # pragma: no mutate
             data = data[lead:]
             cut = f"{label}: output cut to the last {_size(self._max)} of {_size(total)}"
         text = data.decode("utf-8", "replace")
