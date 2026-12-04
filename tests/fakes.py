@@ -54,15 +54,19 @@ class FakeTracker:
     ruled_error: str | None = None
 
     def get_issue(self, number: int) -> Issue:
+        assert number == self.issue.number
         return self.issue
 
     def list_comments(self, number: int) -> list[Comment]:
+        assert number == self.issue.number
         return list(self.comments)
 
     def label_applied_at(self, number: int, label: str) -> datetime | None:
+        assert number == self.issue.number
         return self.label_events.get(label)
 
     def body_edited_at(self, number: int) -> datetime | None:
+        assert number == self.issue.number
         return self.edited_at
 
     def ensure_labels(self, labels: Mapping[str, str]) -> None:
