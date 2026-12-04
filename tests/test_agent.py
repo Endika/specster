@@ -6,26 +6,36 @@ import pytest
 from pydantic import ValidationError
 
 from specster.agent import (
+    _USAGE_ATTR,
     AgentError,
+    Deadline,
     FixOutcome,
     Metered,
     NotYet,
     SubmissionError,
+    attached_usage,
+    check_evidence,
     check_fix,
+    read_handlers,
+    read_tool_specs,
     run_agent,
     run_evidence_planner,
     run_fix_planner,
     run_loop,
+    skill_spec,
+    tool_specs,
 )
 from specster.config import ModelConfig, SkillsConfig
 from specster.ledger import Ledger
 from specster.llm.base import ModelRefusal, ToolCall, ToolResult, ToolSpec, Turn, Usage
 from specster.schemas import (
     EvidencePage,
+    EvidencePlan,
     EvidenceRequest,
     FixPlan,
     QuestionsResult,
     SpecResult,
+    json_schema,
 )
 from specster.skills import SkillBook, load_skills
 from specster.workspace import Workspace
@@ -482,3 +492,433 @@ def test_the_fix_planner_reads_and_submits_through_the_loop(tmp_path: Path) -> N
     )
     assert out.value.addressed == {"c1": ["a"]} and out.turns == 2
     assert "submit_fix" in [t.name for t in model.tools]
+
+
+class Recording(ScriptedModel):
+    def __init__(self, script: list[list[ToolCall] | str]) -> None:
+        super().__init__(script)
+        self.user_texts: list[str | None] = []
+
+    def send(self, results: Sequence[ToolResult] = (), user_text: str | None = None) -> Turn:
+        self.user_texts.append(user_text)
+        return super().send(results, user_text)
+
+
+def _object(props: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+def test_the_read_tools_are_described_to_the_model_exactly() -> None:
+    assert read_tool_specs() == [
+        ToolSpec(
+            "list_dir",
+            "List a repository directory.",
+            _object({"path": {"type": "string", "description": "Repo-relative, default '.'"}}, []),
+        ),
+        ToolSpec(
+            "read_file",
+            "Read numbered lines of a repository file (max 400 per call).",
+            _object(
+                {
+                    "path": {"type": "string"},
+                    "start": {"type": "integer"},
+                    "end": {"type": "integer"},
+                },
+                ["path"],
+            ),
+        ),
+        ToolSpec(
+            "grep",
+            "Search repository files with a Python regex.",
+            _object(
+                {
+                    "pattern": {"type": "string"},
+                    "path_glob": {"type": "string", "description": "gitignore-style glob"},
+                },
+                ["pattern"],
+            ),
+        ),
+    ]
+    assert skill_spec() == ToolSpec(
+        "read_skill",
+        "Read a project skill by name.",
+        _object({"name": {"type": "string"}}, ["name"]),
+    )
+
+
+def test_the_spec_tools_offer_read_skill_only_when_there_are_on_demand_skills() -> None:
+    submits = [
+        ToolSpec(
+            "submit_questions",
+            "Submit clarifying questions. Ends the run.",
+            json_schema(QuestionsResult),
+        ),
+        ToolSpec(
+            "submit_spec",
+            "Submit the technical spec and task plan. Ends the run.",
+            json_schema(SpecResult),
+        ),
+    ]
+    assert tool_specs(False) == [*read_tool_specs(), *submits]
+    assert tool_specs(True) == [*read_tool_specs(), skill_spec(), *submits]
+
+
+def test_a_spec_run_gets_read_skill_only_when_the_repository_has_on_demand_skills(
+    tmp_path: Path,
+) -> None:
+    ws, inline = setup(tmp_path)
+    assert not inline.on_demand
+    model = ScriptedModel([[ToolCall("1", "submit_spec", SPEC)]])
+    run_agent(model, "s", "c", "t", ws, inline, max_turns=5)
+    assert "read_skill" not in [t.name for t in model.tools]
+    on_demand = load_skills(
+        tmp_path, SkillsConfig(load="model_decides"), "spec", lambda *_: b"", None
+    )
+    assert on_demand.on_demand
+    model = ScriptedModel([[ToolCall("1", "submit_spec", SPEC)]])
+    run_agent(model, "s", "c", "t", ws, on_demand, max_turns=5)
+    assert "read_skill" in [t.name for t in model.tools]
+
+
+def test_the_read_handlers_default_the_path_the_glob_and_the_end(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("one\ntwo\nthree\n")
+    (tmp_path / "b.txt").write_text("one\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "c.py").write_text("x\n")
+    ws = Workspace(tmp_path)
+    handlers = read_handlers(ws)
+    assert handlers["list_dir"]({}) == ws.list_dir(".")
+    assert handlers["list_dir"]({"path": "sub"}) == ws.list_dir("sub")
+    assert handlers["list_dir"]({"path": "sub"}) != handlers["list_dir"]({})
+    assert handlers["read_file"]({"path": "a.py"}) == ws.read_file("a.py", 1, None)
+    assert handlers["read_file"]({"path": "a.py", "start": 2, "end": 2}) == ws.read_file(
+        "a.py", 2, 2
+    )
+    assert handlers["read_file"]({"path": "a.py", "end": 2}) == ws.read_file("a.py", 1, 2)
+    assert handlers["read_file"]({"path": "a.py", "end": 2}) != handlers["read_file"](
+        {"path": "a.py"}
+    )
+    assert handlers["grep"]({"pattern": "one"}) == "a.py:1: one\nb.txt:1: one"
+    assert handlers["grep"]({"pattern": "one", "path_glob": "*.py"}) == "a.py:1: one"
+
+
+def test_exactly_the_question_limit_is_accepted_and_one_more_is_refused_with_the_rule(
+    tmp_path: Path,
+) -> None:
+    ws, skills = setup(tmp_path)
+    q = {"question": "q", "why": "w"}
+    model = ScriptedModel(
+        [
+            [ToolCall("1", "submit_questions", {"summary": "s", "questions": [q] * 4})],
+            [ToolCall("2", "submit_questions", {"summary": "s", "questions": [q] * 3})],
+        ]
+    )
+    out = run_agent(model, "s", "c", "t", ws, skills, max_turns=5, max_questions=3)
+    assert model.received[1][0] == ToolResult(
+        "1",
+        "Invalid submission: 4 questions; ask at most 3, the ones that change the spec most. "
+        "Fix it and submit again.",
+        True,
+    )
+    assert isinstance(out.result, QuestionsResult) and len(out.result.questions) == 3
+
+
+def test_changes_are_refused_unless_the_run_is_a_revision(tmp_path: Path) -> None:
+    ws, skills = setup(tmp_path)
+    changed = SPEC | {"changes": ["Dropped the CSV header."]}
+    model = ScriptedModel(
+        [[ToolCall("1", "submit_spec", changed)], [ToolCall("2", "submit_spec", SPEC)]]
+    )
+    run_agent(model, "s", "c", "t", ws, skills, max_turns=5)
+    assert model.received[1][0] == ToolResult(
+        "1",
+        "Invalid submission: changes is only for revising a previous spec; leave it empty. "
+        "Fix it and submit again.",
+        True,
+    )
+    model = ScriptedModel([[ToolCall("1", "submit_spec", changed)]])
+    out = run_agent(model, "s", "c", "t", ws, skills, max_turns=5, revision=True)
+    assert isinstance(out.result, SpecResult) and out.result.changes == ["Dropped the CSV header."]
+
+
+def test_evidence_needs_preview_by_default_and_the_refusal_says_so(tmp_path: Path) -> None:
+    ws, skills = setup(tmp_path)
+    model = ScriptedModel(
+        [
+            [ToolCall("1", "submit_spec", SPEC | {"evidence": EVIDENCE})],
+            [ToolCall("2", "submit_spec", SPEC)],
+        ]
+    )
+    run_agent(model, "s", "c", "t", ws, skills, max_turns=5)
+    assert model.received[1][0].content == (
+        "Invalid submission: evidence and pages need build.preview in the repository's config, "
+        "which is not set; leave both empty. Fix it and submit again."
+    )
+
+
+def test_evidence_names_that_repeat_are_refused_with_the_rule() -> None:
+    request = EvidenceRequest.model_validate(EVIDENCE[0])
+    with pytest.raises(SubmissionError) as err:
+        check_evidence([request, request], [], preview=True)
+    assert str(err.value) == "names of evidence and pages must be unique"
+
+
+def test_an_evidence_body_of_exactly_the_maximum_is_kept_and_one_more_is_refused() -> None:
+    def request(chars: int) -> EvidenceRequest:
+        return EvidenceRequest.model_validate(
+            EVIDENCE[0] | {"method": "POST", "body": {"k": "x" * chars}}
+        )
+
+    check_evidence([request(1992)], [], preview=True)
+    with pytest.raises(SubmissionError) as err:
+        check_evidence([request(1993)], [], preview=True)
+    assert str(err.value) == (
+        "the body of evidence list-users is 2,001 characters as JSON; keep each under 2,000 "
+        "with only the fields the change needs"
+    )
+
+
+def test_the_first_turn_carries_no_note_even_when_it_is_also_the_last() -> None:
+    model = Recording([[ToolCall("1", "submit_x", {})]])
+    run_loop(model, "s", "c", "u", SUBMIT_X, {}, {"submit_x": lambda _a: 1}, 1, "n")
+    assert model.user_texts == [None]
+
+
+def test_the_last_turn_is_warned_from_the_second_turn_on() -> None:
+    model = Recording([[ToolCall("1", "echo", {})], [ToolCall("2", "submit_x", {})]])
+    out = run_loop(
+        model,
+        "s",
+        "c",
+        "u",
+        SUBMIT_X,
+        {"echo": lambda _a: ""},
+        {"submit_x": lambda _a: 1},
+        2,
+        "n",
+    )
+    assert out.value == 1 and model.user_texts == [None, "Last turn: submit now."]
+
+
+def test_a_text_only_turn_between_tool_turns_does_not_add_up_with_a_later_one() -> None:
+    model = Recording(
+        ["thinking", [ToolCall("1", "echo", {})], "thinking again", [ToolCall("2", "submit_x", {})]]
+    )
+    out = run_loop(
+        model,
+        "s",
+        "c",
+        "u",
+        SUBMIT_X,
+        {"echo": lambda _a: ""},
+        {"submit_x": lambda _a: 1},
+        6,
+        "Call submit_x now.",
+    )
+    assert out.value == 1
+    assert model.user_texts == [None, "Call submit_x now.", None, "Call submit_x now."]
+
+
+def test_every_kind_of_tool_answer_carries_its_call_id_and_text() -> None:
+    def fail(_args: dict[str, Any]) -> str:
+        raise ValueError("bad value")
+
+    calls = [
+        ToolCall("raw", "echo", {}, raw_arguments="{oops"),
+        ToolCall("none", "missing", {}),
+        ToolCall("ok", "echo", {}),
+        ToolCall("bad", "fail", {}),
+        ToolCall("sub", "submit_x", {}),
+        ToolCall("after", "echo", {}),
+    ]
+    attempts = 0
+
+    def submit(_args: dict[str, Any]) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise SubmissionError("no good")
+        return 1
+
+    model = ScriptedModel([calls, [ToolCall("done", "submit_x", {})]])
+    run_loop(
+        model,
+        "s",
+        "c",
+        "u",
+        SUBMIT_X,
+        {"echo": lambda _a: "echoed", "fail": fail},
+        {"submit_x": submit},
+        5,
+        "n",
+    )
+    assert list(model.received[1]) == [
+        ToolResult("raw", "arguments were not valid JSON", True),
+        ToolResult("none", "unknown tool missing", True),
+        ToolResult("ok", "echoed", False),
+        ToolResult("bad", "bad value", True),
+        ToolResult("sub", "Invalid submission: no good. Fix it and submit again.", True),
+        ToolResult("after", "echoed", False),
+    ]
+
+
+def test_a_not_yet_answer_carries_its_call_id_and_the_rest_of_the_turn_still_runs() -> None:
+    attempts = 0
+
+    def submit(_args: dict[str, Any]) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise NotYet("tests fail")
+        return 1
+
+    model = ScriptedModel(
+        [
+            [ToolCall("n", "submit_x", {}), ToolCall("e", "echo", {})],
+            [ToolCall("done", "submit_x", {})],
+        ]
+    )
+    run_loop(
+        model, "s", "c", "u", SUBMIT_X, {"echo": lambda _a: "hi"}, {"submit_x": submit}, 5, "n"
+    )
+    assert list(model.received[1]) == [ToolResult("n", "tests fail", True), ToolResult("e", "hi")]
+
+
+def test_a_handler_error_keeps_the_rest_of_the_turn() -> None:
+    def fail(_args: dict[str, Any]) -> str:
+        raise OSError("disk")
+
+    model = ScriptedModel(
+        [
+            [ToolCall("a", "fail", {}), ToolCall("b", "echo", {})],
+            [ToolCall("done", "submit_x", {})],
+        ]
+    )
+    run_loop(
+        model,
+        "s",
+        "c",
+        "u",
+        SUBMIT_X,
+        {"fail": fail, "echo": lambda _a: "hi"},
+        {"submit_x": lambda _a: 1},
+        5,
+        "n",
+    )
+    assert list(model.received[1]) == [ToolResult("a", "disk", True), ToolResult("b", "hi")]
+
+
+def test_two_invalid_submissions_keep_the_usage_and_the_turn_they_ended_on() -> None:
+    def submit(_args: dict[str, Any]) -> str:
+        raise SubmissionError("bad subject")
+
+    model = ScriptedModel([[ToolCall(str(i), "submit_x", {})] for i in range(2)])
+    with pytest.raises(AgentError) as err:
+        run_loop(model, "s", "c", "u", SUBMIT_X, {}, {"submit_x": submit}, 5, "n")
+    assert err.value.usage == Usage(200, 100, 0, 40) and err.value.turns == 2
+
+
+def test_an_agent_error_with_no_turn_counted_says_zero() -> None:
+    assert AgentError("x").turns == 0 and AgentError("x").usage == Usage()
+
+
+def test_usage_attached_to_an_error_is_read_back_and_anything_else_is_ignored() -> None:
+    err = RuntimeError("x")
+    assert attached_usage(err) is None
+    setattr(err, _USAGE_ATTR, "not a pair")
+    assert attached_usage(err) is None
+    setattr(err, _USAGE_ATTR, (Usage(1, 2, 3, 4), 5))
+    assert attached_usage(err) == (Usage(1, 2, 3, 4), 5)
+
+
+def test_deadline_and_metered_models_pass_on_the_provider_the_model_and_the_user_text() -> None:
+    inner = Recording(["a", "b"])
+    deadline = Deadline(inner, lambda: 1.0)
+    assert (deadline.provider, deadline.model) == ("fake", "fake-1")
+    deadline.start("s", "c", "u", []).send((), "note one")
+    ledger = Ledger({})
+    meter = ledger.meter(ModelConfig(model="claude-sonnet-5"))
+    metered = Metered(inner, meter, lambda: None)
+    assert (metered.provider, metered.model) == ("fake", "fake-1")
+    metered.start("s", "c", "u", []).send((), "note two")
+    meter.close()
+    assert inner.user_texts == ["note one", "note two"]
+
+
+def test_the_evidence_planner_nudges_with_its_own_text_and_submits_through_its_own_tool(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "app.py").write_text("ROUTES = {}\n")
+    model = ScriptedModel(["thinking", [ToolCall("1", "submit_evidence", {"why": "Docs only."})]])
+    run_evidence_planner(model, "sys", "ctx", "user", Workspace(tmp_path), 5)
+    assert model.nudges == ["Call submit_evidence now."]
+    assert model.tools[-1] == ToolSpec(
+        "submit_evidence",
+        "Submit the requests and pages to capture, or none, with why. Ends the run.",
+        json_schema(EvidencePlan),
+    )
+
+
+def test_the_fix_planner_nudges_with_its_own_text_and_submits_through_its_own_tool(
+    tmp_path: Path,
+) -> None:
+    model = ScriptedModel(
+        ["thinking", [ToolCall("1", "submit_fix", {"tasks": [FIX_TASK], "not_applied": []})]]
+    )
+    run_fix_planner(model, "s", "c", "u", Workspace(tmp_path), 5, lambda p: checked(p, ("c1",)))
+    assert model.nudges == ["Call submit_fix now."]
+    assert model.tools[-1] == ToolSpec(
+        "submit_fix",
+        "Submit the tasks that apply the review and the items left as they are. Ends the run.",
+        json_schema(FixPlan),
+    )
+
+
+def test_fix_plan_refusals_list_several_ids_and_give_the_whole_instruction() -> None:
+    with pytest.raises(SubmissionError) as err:
+        checked(fix_plan([FIX_TASK | {"addresses": ["c8", "c9"]}], []), ("c1",))
+    assert str(err.value) == "unknown review item ids: c8, c9"
+    declined = [{"id": "c1", "reason": "r"}, {"id": "r2", "reason": "r"}]
+    with pytest.raises(SubmissionError) as err:
+        checked(fix_plan([FIX_TASK | {"addresses": ["c1", "r2"]}], declined))
+    assert str(err.value) == "c1, r2 must be either in a task's addresses or once in not_applied"
+    with pytest.raises(SubmissionError) as err:
+        checked(fix_plan([], []), ("c1", "r2"))
+    assert str(err.value) == (
+        "review items not accounted for: c1, r2; list each in a task's addresses or in "
+        "not_applied with a reason"
+    )
+
+
+def test_a_fix_plan_touching_workflows_or_config_is_refused_with_the_whole_instruction() -> None:
+    workflow = FIX_TASK | {"files": [".github/workflows/ci.yml"]}
+    with pytest.raises(SubmissionError) as err:
+        checked(fix_plan([workflow], []), ("c1",))
+    assert str(err.value) == (
+        ".github/workflows/ci.yml is a workflow file, which this repository does not let "
+        "Specster change; put the items that ask for it in not_applied"
+    )
+    config = FIX_TASK | {"files": [".github/specster/x.md"]}
+    with pytest.raises(SubmissionError) as err:
+        checked(fix_plan([config], []), ("c1",))
+    assert str(err.value) == (
+        ".github/specster/x.md is Specster's configuration, which this repository does not "
+        "let Specster change; put the items that ask for it in not_applied"
+    )
+
+
+def test_a_fix_plan_is_checked_against_the_repositorys_own_config_path() -> None:
+    own = FIX_TASK | {"files": ["tools/bot.yml"]}
+    with pytest.raises(SubmissionError, match=r"tools/bot\.yml is Specster's configuration"):
+        check_fix(
+            fix_plan([own], []),
+            ("c1",),
+            allow_workflows=False,
+            allow_config=False,
+            config_path="tools/bot.yml",
+        )
