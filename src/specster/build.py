@@ -1,5 +1,4 @@
 import contextvars
-import itertools
 import json
 import os
 import queue
@@ -254,7 +253,7 @@ def _freeze(root: Path) -> None:
     Setuid and setgid bits go too, since a slot could set them on its own file before the
     ownership moves to root.
     """
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root):
         # "." is the directory itself; joining it onto dirpath leaves dirpath.
         for name in [".", *dirnames, *filenames]:
             path = Path(dirpath) / name
@@ -831,7 +830,9 @@ class _Build:
         if not any(r.commits for r in self.records.values()):
             return report("failed", "the tasks changed no files")
         max_rounds = self.cfg.build.max_review_rounds
-        for round_no in itertools.count():
+        # The last round always returns, so the extra round of range(max_rounds + 2) is never
+        # reached.
+        for round_no in range(max_rounds + 1):  # pragma: no mutate
             stop = self._stop()
             if stop is not None:
                 return report("budget_exhausted", stop)

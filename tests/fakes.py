@@ -196,7 +196,7 @@ class ScriptBook:
             self.sessions.setdefault(key, []).append(session)
         session.start(system, context, user, tools)
         if self.barrier is not None:
-            self.barrier.wait()
+            self.barrier.wait(5)
         return session
 
 

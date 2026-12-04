@@ -52,7 +52,7 @@ from specster.sandbox import Identity, RunResult, Sandbox, SandboxError
 from specster.schemas import EvidencePage, EvidenceRequest, PlanTask
 from specster.skills import Skill, SkillBook, load_skills
 from specster.worker import WorkerResult
-from specster.workspace import CONFIG_PATH
+from specster.workspace import CONFIG_PATH, FILE_MAX_BYTES
 from tests.fakes import ScriptBook, ScriptedModel, make_repo
 from tests.test_approved import T0, human
 
@@ -1729,6 +1729,13 @@ def test_a_file_that_moved_is_reported_with_its_path_and_the_cause(tmp_path: Pat
     assert str(moved.value) == "app.py: changed on the branch since the task's tree was made"
 
 
+def test_a_write_that_is_refused_is_reported_as_the_conflict_itself(tmp_path: Path) -> None:
+    huge = "x" * (FILE_MAX_BYTES + 1)
+    with pytest.raises(BuildConflict) as refused:
+        apply_changes(tmp_path, {"big.txt": huge}, {"big.txt": None})
+    assert str(refused.value) == "big.txt: larger than 2 MB"
+
+
 def test_a_symlink_in_the_tree_is_reported_as_the_conflict_itself(tmp_path: Path) -> None:
     tree = tmp_path / "tree"
     tree.mkdir()
@@ -1981,8 +1988,12 @@ def test_a_build_with_a_fraction_of_a_second_left_is_not_out_of_time(tmp_path: P
     assert report.status == "approved" and report.out_of_time is False
 
 
+@pytest.mark.parametrize(
+    ("origin", "plan_text"),
+    [("issue", "The approved spec"), ("pull_request", "The review comments on the pull request")],
+)
 def test_the_prompts_follow_the_skills_the_tests_and_the_origin_of_the_build(
-    tmp_path: Path,
+    tmp_path: Path, origin: Literal["issue", "pull_request"], plan_text: str
 ) -> None:
     def skills(name: str) -> SkillBook:
         inline = Skill(f"{name}-rules", "d", frozenset(ALL_PHASES), f"{name} body", "repo", None)
@@ -1993,17 +2004,15 @@ def test_the_prompts_follow_the_skills_the_tests_and_the_origin_of_the_build(
     book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
     reviewer = ScriptedModel([verdict("approve")])
     s = setup(tmp_path, [task("a", "app.py")], book, reviewer, build=BuildConfig(test_command=PASS))
-    s = replace(s, build_skills=built, review_skills=reviewed, origin="pull_request")
+    s = replace(s, build_skills=built, review_skills=reviewed, origin=origin)
     assert run_build(s).status == "approved"
     worker = book.sessions['id="a"'][0]
-    assert worker.system == worker_system_prompt(s.persona, built.on_demand, True, "pull_request")
+    assert worker.system == worker_system_prompt(s.persona, built.on_demand, True, origin)
     assert worker.context == context_block(s.repo_map, built.inline)
-    assert "The review comments on the pull request this task belongs to:" in worker.user_text
-    assert reviewer.system == reviewer_system_prompt(
-        s.persona, reviewed.on_demand, True, "pull_request"
-    )
+    assert f"{plan_text} this task belongs to:" in worker.user_text
+    assert reviewer.system == reviewer_system_prompt(s.persona, reviewed.on_demand, True, origin)
     assert reviewer.context == context_block(s.repo_map, reviewed.inline)
-    assert reviewer.user_text.startswith("The review comments on the pull request:\n")
+    assert reviewer.user_text.startswith(f"{plan_text}:\n")
 
 
 def test_the_final_tests_of_each_round_run_in_an_enclosure_of_their_own(
@@ -2115,6 +2124,7 @@ def test_each_attempt_of_a_task_works_in_an_enclosure_named_for_its_round_and_mo
     assert enclosures == ["w0-a", "w0-a-escalated", "w1-a", "w2-a-escalated"]
     trees = [path for path in log.handed if path.name == "tree"]
     assert [tree.parent.name for tree in trees] == enclosures
+    assert [name for _, name in log.homes] == ["home"] * 4
 
 
 def test_a_task_blocked_twice_without_an_escalation_model_stays_on_the_worker(
