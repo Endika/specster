@@ -167,11 +167,13 @@ def render_pr_body(view: BuildView, ctx: RenderContext) -> str:
             body += [f"Closes #{view.issue_number}", ""]
         return body
 
+    changed = [i for i in report.evidence.items if i.changed] if report.evidence else []
+    pages = report.evidence.pages if report.evidence else ()
     sizes = {
         "findings": len(report.minor),
         "unapplied": len(view.unapplied),
-        "evidence": sum(1 for i in report.evidence.items if i.changed) if report.evidence else 0,
-        "pages": len(report.evidence.pages) if report.evidence else 0,
+        "evidence": len(changed),
+        "pages": len(pages),
         "rows": len(report.tasks),
     }
     return _fit(ctx, make, sizes)

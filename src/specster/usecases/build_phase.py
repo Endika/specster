@@ -134,7 +134,7 @@ def report_facts(
 
 
 def _build_metrics(
-    run: RunContext, ledger: Ledger, report: BuildReport, books: Sequence[SkillBook], **fields: Any
+    run: RunContext, ledger: Ledger, report: BuildReport, books: Sequence[SkillBook]
 ) -> RunMetrics:
     return run.metrics(
         _BUILD_OUTCOMES[report.status],
@@ -145,7 +145,6 @@ def _build_metrics(
         turns=ledger.turns(),
         **report_facts(run, report, books),
         **usage_fields(ledger.usage()),
-        **fields,
     )
 
 
@@ -326,8 +325,12 @@ class BuildPhase:
         run = self.run
         cfg, labels, env = run.cfg, run.cfg.labels, run.env
         login = approval.login
-        email = noreply_email(login, run.tracker.user_id(login) if login else None)
-        git = self.git = Git(env.workspace, Author(cfg.persona.name, email), scratch / "git-home")
+        # An approved plan always has a login; the guard only narrows the type for mypy.
+        user_id = run.tracker.user_id(login) if login else None  # pragma: no mutate
+        email = noreply_email(login, user_id)
+        # The name of a private scratch directory cannot be observed.
+        home = scratch / "git-home"  # pragma: no mutate
+        git = self.git = Git(env.workspace, Author(cfg.persona.name, email), home)
         try:
             base = git.head()
         except GitError as e:
@@ -411,7 +414,8 @@ class BuildPhase:
         run = self.run
         labels, env, n, branch = run.cfg.labels, run.env, run.number, tools.branch
         spec = approval.spec
-        branch_url = None
+        # Only the truthiness of branch_url is read, so "" and None render the same.
+        branch_url = None  # pragma: no mutate
         if report.commits > 0:
             try:
                 git.push(f"{env.server_url}/{env.repo}.git", branch, env.token)
