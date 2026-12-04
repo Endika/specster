@@ -904,6 +904,8 @@ def item(key: str) -> ReviewItem:
 @pytest.mark.parametrize(
     ("key", "built", "state", "detail"),
     [
+        ("c1", False, "planned", "t1 t2"),
+        ("c1", True, "applied", "a1 b2"),
         ("c3", False, "planned", ""),
         ("c3", True, "unapplied", ""),
     ],
