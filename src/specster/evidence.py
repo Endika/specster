@@ -411,13 +411,9 @@ def collect(
             problems.append(SideProblem(side, why, logs.get(side, "")[-LOG_TAIL_CHARS:]))
             notes.setdefault(side, why)
         captures[side] = got
-    items = tuple(
-        EvidenceItem(r, b, h, diff_text(r.name, b, h))
-        # Both lists were made `len(requests)` long above, so the lengths cannot differ.
-        for r, b, h in zip(
-            requests, captures["base"], captures["head"], strict=True
-        )  # pragma: no mutate
-    )
+    # Both lists were made `len(requests)` long above, so the lengths cannot differ.
+    pairs = zip(requests, captures["base"], captures["head"], strict=True)  # pragma: no mutate
+    items = tuple(EvidenceItem(r, b, h, diff_text(r.name, b, h)) for r, b, h in pairs)
 
     def side_shots(side: Side, page: EvidencePage) -> tuple[Shot, ...]:
         got = shots.get(side, {}).get(page.name, ())
