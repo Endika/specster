@@ -431,28 +431,28 @@ def _files_client(pages: list[list[dict[str, object]]]) -> GitHubRest:
 def test_pull_files_follows_pages_and_keeps_binary_files_without_a_patch() -> None:
     result = _files_client([[_file(1)], [_file(2, None)]]).pull_files(9)
     assert [(f.path, f.patch) for f in result.files] == [("f1.py", "+x"), ("f2.py", "")]
-    assert not result.truncated
+    assert result.truncated is False
 
 
 def test_pull_files_stops_at_the_file_cap_and_says_so() -> None:
     pages = [[_file(i) for i in range(100)] for _ in range(4)]
     result = _files_client(pages).pull_files(9)
     assert len(result.files) == github.MAX_PULL_FILES
-    assert result.truncated
+    assert result.truncated is True
 
 
 def test_pull_files_exactly_at_the_file_cap_is_not_truncated() -> None:
     pages = [[_file(i) for i in range(100)] for _ in range(3)]
     result = _files_client(pages).pull_files(9)
     assert len(result.files) == github.MAX_PULL_FILES
-    assert not result.truncated
+    assert result.truncated is False
 
 
 def test_pull_files_stops_before_the_file_that_overflows_the_patch_budget() -> None:
     big = "+" * (github.MAX_PULL_PATCH_CHARS // 2 + 1)
     result = _files_client([[_file(1, big), _file(2, big), _file(3)]]).pull_files(9)
     assert [f.path for f in result.files] == ["f1.py"]
-    assert result.truncated
+    assert result.truncated is True
 
 
 def _thread(i: int, resolved: bool = False, total: int = 1) -> dict[str, object]:
@@ -955,7 +955,7 @@ def test_pull_files_fill_the_patch_budget_exactly_without_truncating() -> None:
     half = "+" * (github.MAX_PULL_PATCH_CHARS // 2)
     result = _files_client([[_file(1, half), _file(2, half)]]).pull_files(9)
     assert len(result.files) == 2
-    assert not result.truncated
+    assert result.truncated is False
 
 
 def test_pull_files_count_every_patch_against_the_budget() -> None:
@@ -963,7 +963,7 @@ def test_pull_files_count_every_patch_against_the_budget() -> None:
     sizes = (budget // 2, budget // 4, budget // 2)
     result = _files_client([[_file(i, "+" * n) for i, n in enumerate(sizes)]]).pull_files(9)
     assert len(result.files) == 2
-    assert result.truncated
+    assert result.truncated is True
 
 
 @pytest.mark.parametrize(
