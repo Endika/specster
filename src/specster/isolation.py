@@ -170,10 +170,10 @@ def _repo(scratch: Path, canary: str) -> tuple[Path, Git, Path]:
     repo = scratch / "repo"
     repo.mkdir()
     git = Git(repo, Author("Specster", BOT_EMAIL), scratch / "git-home")
-    git.run("init", "-q", "-b", "main")
+    git.run("init", "-b", "main")
     (repo / "app.py").write_text("x = 1\n")
-    git.run("add", "--", "app.py")
-    git.run("commit", "-q", "-m", "chore: init")
+    git.run("add", "app.py")
+    git.run("commit", "-m", "chore: init")
     header = f'[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic {canary}\n'
     # As actions/checkout v6+ does: the token in a file reached through includeIf.
     include = scratch / "checkout-creds.config"
@@ -192,8 +192,8 @@ def _alive(pid: int) -> bool:
         text = Path(f"/proc/{pid}/status").read_text()
     except OSError:
         return False
-    fields = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
-    return not fields.get("State", "").strip().startswith("Z")
+    state = next(line for line in text.splitlines() if line.startswith("State:")).split()[1]
+    return state != "Z"
 
 
 def subreaper(on: bool) -> None:
@@ -230,7 +230,8 @@ def _docker_socket(scratch: Path) -> tuple[Path, list[str]]:
 
 def isolation_check(scratch: Path) -> list[str]:
     """Run a probe in a sandbox slot against planted secrets; return every way it got through."""
-    canary = os.environ.get(CANARY_ENV, "")
+    # Any default shorter than _MIN_CANARY is refused the same way.
+    canary = os.environ.get(CANARY_ENV, "")  # pragma: no mutate
     if len(canary) < _MIN_CANARY:
         return [
             f"{CANARY_ENV} is not set (or shorter than {_MIN_CANARY} chars): "
