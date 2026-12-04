@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import pytest
 
@@ -876,6 +876,22 @@ def test_a_fatal_error_stops_the_queued_workers_of_the_level(tmp_path: Path) -> 
     with pytest.raises(SandboxError, match="lock_down"):
         run_build(s)
     assert list(book.sessions) == ['id="a"']
+
+
+def test_a_failure_right_after_taking_a_slot_gives_it_back_and_stops_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = ScriptBook({f'id="{t}"': [[done(f"feat({t}): x")]] for t in "abc"})
+    tasks = [task("a", "app.py"), task("b", "util.py"), task("c", "other.py")]
+    s = setup(tmp_path, tasks, book, ScriptedModel([]), build=BuildConfig(max_parallel=1))
+
+    def broken(*_: object) -> NoReturn:
+        raise RuntimeError("no role")
+
+    monkeypatch.setattr(_Build, "_worker_role", broken)
+    with pytest.raises(RuntimeError) as failed:
+        run_build(s)
+    assert str(failed.value) == "no role" and book.sessions == {}
 
 
 class Fatal(BaseException):

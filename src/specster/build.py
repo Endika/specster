@@ -362,6 +362,8 @@ class _Build:
         self._active = 0
         self._lock = threading.Lock()
         slots = range(1, self.cfg.build.max_parallel + 1)
+        # With no slot the first worker would wait for one forever: fail here instead.
+        assert slots, f"max_parallel {self.cfg.build.max_parallel} gives no build slot"
         self._sandboxes = {slot: setup.make_sandbox(slot) for slot in slots}
         self._free: queue.Queue[int] = queue.Queue()
         for slot in slots:
@@ -447,12 +449,16 @@ class _Build:
         slot = self._free.get()
         with self._lock:
             self._active += 1
-            self.parallel_used = max(self.parallel_used, self._active)
-        enclosure = self.s.scratch / f"w{round_no}-{task.id}{'-escalated' if escalated else ''}"
-        role, model = self._worker_role(escalated)
+        enclosure: Path | None = None
         started = False
         meter: Meter | None = None
+        # Everything after taking the slot is inside the try: a failure that skipped the finally
+        # would keep the slot, and every task still waiting for one would hang.
         try:
+            with self._lock:
+                self.parallel_used = max(self.parallel_used, self._active)
+            enclosure = self.s.scratch / f"w{round_no}-{task.id}{'-escalated' if escalated else ''}"
+            role, model = self._worker_role(escalated)
             sandbox = self._sandboxes[slot]
             tree = self._enclose(sandbox, enclosure, base)
             # Snapshot the task's files before the slot can touch them.
@@ -504,7 +510,8 @@ class _Build:
         finally:
             if meter is not None:
                 meter.close()
-            shutil.rmtree(enclosure, ignore_errors=True)
+            if enclosure is not None:
+                shutil.rmtree(enclosure, ignore_errors=True)
             with self._lock:
                 self._active -= 1
             self._free.put(slot)
