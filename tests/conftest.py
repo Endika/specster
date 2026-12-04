@@ -1,3 +1,4 @@
+import functools
 import shutil
 import tempfile
 import warnings
@@ -43,12 +44,28 @@ class Point:
     attributes: dict[str, object]
 
 
-@pytest.fixture(scope="session")
-def metric_reader() -> InMemoryMetricReader:
+# OpenTelemetry accepts a global provider only once per process, and mutmut runs pytest several
+# times in one process, so the reader and the exporter are installed once and then reused.
+@functools.cache
+def _installed_metric_reader() -> InMemoryMetricReader:
     # Delta makes a gauge report only what was set since the previous reading.
     reader = InMemoryMetricReader(preferred_temporality={_Gauge: AggregationTemporality.DELTA})
     metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
     return reader
+
+
+@functools.cache
+def _installed_span_exporter() -> InMemorySpanExporter:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    return exporter
+
+
+@pytest.fixture(scope="session")
+def metric_reader() -> InMemoryMetricReader:
+    return _installed_metric_reader()
 
 
 @pytest.fixture
@@ -74,11 +91,7 @@ def metric_points(metric_reader: InMemoryMetricReader) -> Callable[[], list[Poin
 
 @pytest.fixture(scope="session")
 def span_exporter() -> InMemorySpanExporter:
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    trace.set_tracer_provider(provider)
-    return exporter
+    return _installed_span_exporter()
 
 
 @pytest.fixture
