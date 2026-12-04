@@ -429,3 +429,27 @@ _GOLDEN = {
 def test_the_prompt_prose_is_unchanged(name: str) -> None:
     """A wording change lands here on purpose: review the new text, then update the digest."""
     assert _digest(_PROMPTS[name]()) == _GOLDEN[name]
+
+
+def test_the_review_block_separates_its_sections_with_blank_lines() -> None:
+    lines = review_block("S", [TASK], [], "D", None, "T", "n").split("\n")
+    assert lines[:3] == ["The approved spec:", "S", ""]
+    assert lines[lines.index("Plan tasks (JSON):") - 1] == ""
+    assert lines[lines.index("Commits:") - 1] == ""
+    assert lines[lines.index("<diff-n>") - 1] == ""
+    assert lines[lines.index("<tests-n>") - 1] == ""
+    assert lines[lines.index("</tests-n>") - 1] == "T"
+
+
+def test_a_revision_without_approved_evidence_adds_nothing_between_plan_and_end() -> None:
+    comment = Comment(1, "specster[bot]", "Bot", "NONE", "b", T0, T0)
+    plain = ApprovedSpec(comment, [TASK], "0" * 64, "Spec.")
+    assert revision_block(plain, "n").endswith("]\n</previous_spec-n>")
+    page = EvidencePage(name="users-page", path="/users", why="x")
+    block = revision_block(dataclasses.replace(plain, pages=(page,)), "n")
+    assert "]\n\nApproved pages (JSON):\n" in block
+
+
+def test_the_pull_block_says_none_when_no_file_changed() -> None:
+    block, _, _ = pull_block(_pull(), PullFiles((), truncated=False), "n")
+    assert "<changed_files-n>\n(none)\n</changed_files-n>" in block
