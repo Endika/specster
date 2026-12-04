@@ -120,7 +120,8 @@ Shoot = Callable[[Side], tuple[Mapping[str, Sequence[Shot]], str]]
 
 def _too_deep(raw: bytes) -> bool:
     depth = 0
-    in_string = escaped = False
+    # None would do as well as False: both are only ever tested for truth.
+    in_string = escaped = False  # pragma: no mutate
     for byte in raw:
         if in_string:
             if escaped:
@@ -412,7 +413,10 @@ def collect(
         captures[side] = got
     items = tuple(
         EvidenceItem(r, b, h, diff_text(r.name, b, h))
-        for r, b, h in zip(requests, captures["base"], captures["head"], strict=True)
+        # Both lists were made `len(requests)` long above, so the lengths cannot differ.
+        for r, b, h in zip(
+            requests, captures["base"], captures["head"], strict=True
+        )  # pragma: no mutate
     )
 
     def side_shots(side: Side, page: EvidencePage) -> tuple[Shot, ...]:
