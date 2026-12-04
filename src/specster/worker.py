@@ -87,7 +87,8 @@ class TaskTools:
         self.runs = 0
         self.last: RunResult | None = None
         self.truncations: list[str] = []
-        self._set_up = False
+        # Only read as a truth value, so False and None behave the same.
+        self._set_up = False  # pragma: no mutate
         # This turn's run: the workspace write count it saw, whether it passed, its tool text.
         self._turn_run: tuple[int, bool, str] | None = None
         # The latest run of any turn, in the same form.
@@ -115,10 +116,13 @@ class TaskTools:
             return NO_TESTS
         if self._turn_run is not None:
             raise ToolError(ONE_RUN)
+        return self._run_this_turn(self.test)[2]
+
+    def _run_this_turn(self, test: Sequence[str]) -> tuple[int, bool, str]:
         seen = self.ws.writes
-        passed, text = self._tests(self.test)
-        self._turn_run = self._last_run = (seen, passed, text)
-        return text
+        passed, text = self._tests(test)
+        self._turn_run = self._last_run = run = (seen, passed, text)
+        return run
 
     def _tests(self, test: Sequence[str]) -> tuple[bool, str]:
         if self.setup is not None and not self._set_up:
@@ -140,9 +144,7 @@ class TaskTools:
         if self._turn_run is None and last is not None and last[0] == self.ws.writes and last[1]:
             # An earlier turn's passing run already saw exactly these files.
             return submission
-        if self._turn_run is None:
-            self.run_tests()
-        seen, passed, text = self._turn_run or (self.ws.writes, False, "")
+        seen, passed, text = self._turn_run or self._run_this_turn(self.test)
         if seen != self.ws.writes:
             raise NotYet(CHANGED_SINCE)
         if not passed:
