@@ -1,0 +1,39 @@
+# Surviving mutants no test can tell from the original code, with the reason.
+# `make mutation` ignores them. A mutant's number changes when its function does.
+specster.approved.x_load_spec__mutmut_78                              # a redundant guard: with fixes the tasks always differ
+specster.approved.x_safe_path__mutmut_17                              # a redundant check: the hard patterns match both forms
+specster.approved.x_safe_path__mutmut_19                              # a redundant check: the hard patterns match both forms
+specster.build.xǁ_Buildǁ_attempt__mutmut_38                           # only tested against None before use
+specster.build.xǁ_Buildǁ_attempt__mutmut_39                           # only tested for truth: None acts as False
+specster.config.x__reviewer_default__mutmut_3                         # ModelConfig's default model is the same one
+specster.event.x_parse_event__mutmut_50                               # typing.cast does nothing at runtime
+specster.evidence.x__too_deep__mutmut_11                              # only tested for truth: None acts as False
+specster.evidence.x__too_deep__mutmut_3                               # only tested for truth: None acts as False
+specster.evidence.x__with_status__mutmut_20                           # a redundant bound: the read already stops at the cap
+specster.evidence.x_capture__mutmut_13                                # httpx reads follow_redirects for truth
+specster.evidence.x_normalize__mutmut_21                              # json.dumps reads ensure_ascii for truth
+specster.git.xǁGitǁremote_head__mutmut_29                             # the line holds one tab, so partition and rpartition agree
+specster.isolation.x__alive__mutmut_10                                # status lines hold one colon, so split and rsplit agree
+specster.isolation.x__alive__mutmut_18                                # /proc/<pid>/status always has a State line
+specster.isolation.x__alive__mutmut_20                                # /proc/<pid>/status always has a State line
+specster.isolation.x__alive__mutmut_22                                # /proc/<pid>/status always has a State line
+specster.isolation.x__repo__mutmut_23                                 # -q only silences output that run() captures
+specster.isolation.x__repo__mutmut_38                                 # -- is a safety net: the path is a fixed name
+specster.isolation.x__repo__mutmut_48                                 # -q only silences output that run() captures
+specster.metrics.x_last_marker__mutmut_13                             # start is never -2
+specster.metrics.x_last_marker__mutmut_6                              # with start -1 the marker cannot match
+specster.metrics.x_last_plan_marker__mutmut_13                        # start is never -2
+specster.metrics.x_last_plan_marker__mutmut_6                         # with start -1 the marker cannot match
+specster.mise.x__trusted__mutmut_4                                    # every symlink on Linux is mode 0777, refused by the write-bits check
+specster.render.common.x__outside_spans__mutmut_2                     # text[None:x] is text[0:x]
+specster.repomap.x_build_repo_map__mutmut_36                          # one more pass over a text already known not to fit
+specster.review_input.xǁ_Readerǁthread__mutmut_23                     # only tested for truth: None acts as False
+specster.schemas.x_json_schema__mutmut_10                             # $defs is read only when a $ref exists, and then it exists
+specster.schemas.x_json_schema__mutmut_8                              # $defs is read only when a $ref exists, and then it exists
+specster.screenshot_exec.x_main__mutmut_15                            # only tested for truth: None acts as False
+specster.telemetry.x_signals__mutmut_7                                # any default but "true" leaves the SDK on
+specster.usecases.cleanup_phase.xǁCleanupPhaseǁexecute__mutmut_11     # the name of a private scratch directory
+specster.usecases.cleanup_phase.xǁCleanupPhaseǁexecute__mutmut_24     # the name of a private scratch directory
+specster.usecases.evidence_phase.xǁEvidencePhaseǁ__init____mutmut_12  # only tested for truth: None acts as False
+specster.workspace.xǁTaskWorkspaceǁ_write__mutmut_28                  # only tested for truth: None acts as False
+specster.workspace.xǁWorkspaceǁ_resolve__mutmut_12                    # a redundant guard: the root is never ignored
