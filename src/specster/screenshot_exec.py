@@ -73,7 +73,7 @@ def main(args: list[str]) -> int:
     pages = json.loads(pages_json)
     # Imported here: only the browser venv has Playwright.
     sync_api: Any = importlib.import_module("playwright.sync_api")
-    failed = 0
+    failed = False
     with sync_api.sync_playwright() as playwright:
         browser = playwright.chromium.launch(args=LAUNCH_ARGS, timeout=float(timeout_s) * 1000)
         try:
@@ -91,7 +91,7 @@ def main(args: list[str]) -> int:
                             float(timeout_s),
                         )
                     except Exception as e:
-                        failed += 1
+                        failed = True
                         print(f"{page['name']} {viewport}: failed: {type(e).__name__}: {e}")
                     else:
                         took = time.monotonic() - started

@@ -2,7 +2,7 @@ import json
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from specster.schemas import PlanTask, QuestionsResult, ReviewResult, SpecResult, json_schema
 
@@ -118,3 +118,48 @@ def test_coerced_lists_still_have_their_limits() -> None:
     task = TASK | {"acceptance": ""}
     with pytest.raises(ValidationError):
         SpecResult.model_validate(SPEC | {"tasks": [task]})
+
+
+def test_a_field_with_a_description_and_a_cap_keeps_both_in_its_schema() -> None:
+    assert json_schema(QuestionsResult)["properties"]["questions"]["items"]["properties"][
+        "question"
+    ] == {
+        "type": "string",
+        "maxLength": 400,
+        "description": "One concrete question the spec depends on, one sentence.",
+    }
+
+
+def test_a_field_without_a_description_has_none_in_its_schema() -> None:
+    schema = json_schema(PlanTask)["properties"]["title"]
+    assert schema == {"type": "string", "maxLength": 120}
+
+
+class _Leaf(BaseModel):
+    name: str
+
+
+class _Middle(BaseModel):
+    leaf: _Leaf
+    maybe: _Leaf | None = None
+
+
+class _Top(BaseModel):
+    middle: _Middle
+
+
+def test_nested_models_are_inlined_at_every_depth_and_inside_lists_without_titles() -> None:
+    leaf = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+    middle = {
+        "type": "object",
+        "properties": {
+            "leaf": leaf,
+            "maybe": {"anyOf": [leaf, {"type": "null"}], "default": None},
+        },
+        "required": ["leaf"],
+    }
+    assert json_schema(_Top) == {
+        "type": "object",
+        "properties": {"middle": middle},
+        "required": ["middle"],
+    }

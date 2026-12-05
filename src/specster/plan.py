@@ -71,7 +71,8 @@ def levels(tasks: Sequence[PlanTask]) -> dict[str, int]:
             raise PlanError(f"dependency cycle through '{node}'")
         visiting.add(node)
         depth[node] = 1 + max((visit(d) for d in deps[node]), default=-1)
-        visiting.discard(node)
+        # A finished node is in `depth`, checked first, so a stale entry here is inert.
+        visiting.discard(node)  # pragma: no mutate
         return depth[node]
 
     for task in tasks:

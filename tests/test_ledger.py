@@ -1,6 +1,8 @@
 import threading
 
-from specster.config import ModelConfig
+import pytest
+
+from specster.config import ModelConfig, PriceEntry
 from specster.ledger import Ledger
 from specster.llm.base import Usage
 
@@ -54,3 +56,26 @@ def test_a_meter_counts_the_turns_it_has_seen() -> None:
     meter.turn(Usage(100, 50, 0, 0))
     meter.turn(Usage(1, 1, 0, 0))
     assert meter.turns == 2 and meter.usage.input_tokens == 101
+
+
+def test_a_role_reports_every_kind_of_token_it_used() -> None:
+    led = Ledger({})
+    led.add("worker", ModelConfig(model="claude-opus-5-5"), Usage(1, 2, 3, 4), 1)
+    role = led.roles()["worker"]
+    assert (role.input_tokens, role.cache_read_tokens) == (1, 2)
+    assert (role.cache_write_tokens, role.output_tokens) == (3, 4)
+
+
+def test_the_known_cost_is_rounded_to_six_decimals() -> None:
+    led = Ledger({"m": PriceEntry(input=0.5, output=0, cache_read=0, cache_write=0)})
+    led.add("worker", ModelConfig(model="m"), Usage(3, 0, 0, 0), 1)
+    assert led.known_cost() == 0.000002
+
+
+def test_the_known_cost_drops_what_the_sum_carries_beyond_six_decimals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("specster.ledger.cost_usd", lambda *_: 1.0000004)
+    led = Ledger({})
+    led.add("worker", ModelConfig(model="m"), Usage(1, 0, 0, 0), 1)
+    assert led.known_cost() == 1.0

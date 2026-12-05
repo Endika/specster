@@ -80,6 +80,28 @@ class _AlwaysRacedGit(Git):
         self._rival(self._n)
 
 
+class _TokenSpyGit(Git):
+    pushed_with: list[str] = []
+
+    def push_update(
+        self, url: str, sha: str | None, branch: str, token: str, expect: str | None
+    ) -> bool:
+        self.pushed_with.append(token)
+        return super().push_update(url, sha, branch, token, expect)
+
+
+@pytest.mark.parametrize("removing", [False, True])
+def test_the_push_carries_the_token(tmp_path: Path, removing: bool) -> None:
+    _, remote = setup(tmp_path)
+    git = _TokenSpyGit(tmp_path / "repo", AUTHOR, tmp_path / "h4")
+    git.pushed_with = []
+    url = str(remote)
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
+    if removing:
+        assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+    assert git.pushed_with == [TOKEN] * (2 if removing else 1)
+
+
 def test_publish_retries_once_when_the_branch_moved(tmp_path: Path) -> None:
     git, remote = setup(tmp_path)
     url = str(remote)
@@ -175,3 +197,80 @@ def test_publish_refuses_workflow_and_escaping_paths(
     with pytest.raises(EvidenceBranchError):
         publish(git, str(remote), TOKEN, folder, {name: b""}, tmp_path / "s")
     assert _read(remote, "ls-remote", str(remote)) == ""
+
+
+class _SpyGit(Git):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def remote_head(self, url: str, branch: str, token: str) -> str | None:
+        self.calls.append(("remote_head", (url, branch, token)))
+        return super().remote_head(url, branch, token)
+
+    def fetch_ref(self, url: str, branch: str, token: str, into: str) -> None:
+        self.calls.append(("fetch_ref", (url, branch, token, into)))
+        super().fetch_ref(url, branch, token, into)
+
+    def commit_tree_files(self, *args: Any, **kwargs: Any) -> str:
+        self.calls.append(("commit_tree_files", args[1:]))
+        return super().commit_tree_files(*args, **kwargs)
+
+
+def _spy(tmp_path: Path) -> tuple[_SpyGit, Path]:
+    make_repo(tmp_path / "repo", {"app.py": "x = 1\n"})
+    return _SpyGit(tmp_path / "repo", AUTHOR, tmp_path / "h", log_argv=True), make_remote(
+        tmp_path / "r.git"
+    )
+
+
+def test_publish_hands_the_token_and_the_scratch_index_to_git(tmp_path: Path) -> None:
+    git, remote = _spy(tmp_path)
+    url, scratch = str(remote), tmp_path / "deep" / "er" / "s"
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, scratch)
+    git.calls.clear()
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"2"}, scratch)
+    assert git.calls[0] == ("remote_head", (url, EVIDENCE_BRANCH, TOKEN))
+    assert git.calls[1] == ("fetch_ref", (url, EVIDENCE_BRANCH, TOKEN, "refs/specster/evidence"))
+    name, args = git.calls[2]
+    assert name == "commit_tree_files"
+    assert args[-1] == scratch / "evidence.index"
+
+
+def test_remove_hands_the_token_to_git(tmp_path: Path) -> None:
+    git, remote = _spy(tmp_path)
+    url = str(remote)
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
+    publish(git, url, TOKEN, "pr-8", {"a.json": b"1"}, tmp_path / "s")
+    git.calls.clear()
+    assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+    assert git.calls[0] == ("remote_head", (url, EVIDENCE_BRANCH, TOKEN))
+
+
+def test_remove_compares_trees_with_end_of_options(tmp_path: Path) -> None:
+    git, remote = _spy(tmp_path)
+    url = str(remote)
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
+    git.argv_log.clear()
+    assert remove(git, url, TOKEN, "pr-9", tmp_path / "s") is False
+    parses = [a for a in git.argv_log if "rev-parse" in a]
+    assert parses
+    assert all(a[a.index("rev-parse") + 1] == "--end-of-options" for a in parses)
+
+
+def test_removing_the_last_folder_lists_the_tree_with_end_of_options(tmp_path: Path) -> None:
+    git, remote = _spy(tmp_path)
+    url = str(remote)
+    publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
+    git.argv_log.clear()
+    assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+    listings = [a for a in git.argv_log if "ls-tree" in a]
+    assert len(listings) == 1
+    assert listings[0][listings[0].index("ls-tree") + 1] == "--end-of-options"
+
+
+def test_refusal_names_the_path_and_the_branch(tmp_path: Path) -> None:
+    git, remote = setup(tmp_path)
+    with pytest.raises(EvidenceBranchError) as err:
+        publish(git, str(remote), TOKEN, "pr-7", {"../x": b""}, tmp_path / "s")
+    assert str(err.value) == "refusing to write 'pr-7/../x' to specster-evidence"

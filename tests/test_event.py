@@ -32,8 +32,14 @@ def test_bot_sender_is_skipped_to_avoid_loops() -> None:
 
 
 def test_dispatch_needs_issue_number() -> None:
-    with pytest.raises(EventError, match="issue_number"):
+    with pytest.raises(EventError) as e:
         parse_event("workflow_dispatch", {"sender": {"login": "e", "type": "User"}}, None)
+    assert str(e.value) == "workflow_dispatch needs the issue_number input"
+
+
+def test_a_sender_without_a_login_is_the_empty_string() -> None:
+    payload = labeled("ai-spec") | {"sender": {"type": "User"}}
+    assert parse_event("issues", payload, None).sender == ""
 
 
 def test_dispatch_with_issue_runs() -> None:
@@ -44,8 +50,9 @@ def test_dispatch_with_issue_runs() -> None:
 
 def test_pull_request_label_is_rejected() -> None:
     payload = labeled("ai-spec") | {"issue": {"number": 7, "pull_request": {"url": "x"}}}
-    with pytest.raises(EventError, match="pull request"):
+    with pytest.raises(EventError) as e:
         parse_event("issues", payload, None)
+    assert str(e.value) == "labels on pull requests are not supported"
 
 
 def test_build_label_and_dispatch_phase_select_the_build_phase() -> None:
@@ -134,3 +141,49 @@ def test_other_pull_request_actions_are_unsupported() -> None:
 def test_pull_request_labels_on_an_issue_are_skipped(label: str) -> None:
     t = parse_event("issues", labeled(label), None)
     assert skip_reason(t, LabelsConfig()) == f"label '{label}' is not 'ai-spec' or 'ai-build'"
+
+
+def test_a_dispatch_phase_other_than_spec_or_build_says_what_is_allowed() -> None:
+    with pytest.raises(EventError) as err:
+        parse_event("workflow_dispatch", SENDER, "3", "deploy")
+    assert str(err.value) == "workflow_dispatch phase must be spec or build"
+
+
+def test_a_sender_without_a_type_is_a_user() -> None:
+    assert parse_event("workflow_dispatch", {"sender": {"login": "e"}}, "3").sender_type == "User"
+    assert parse_event("workflow_dispatch", {}, "3").sender_type == "User"
+
+
+@pytest.mark.parametrize("phase", [None, "", "  "])
+def test_a_dispatch_without_a_phase_is_a_spec_run(phase: str | None) -> None:
+    trig = parse_event("workflow_dispatch", SENDER, "3", phase)
+    assert trig.dispatch_phase == "spec"
+
+
+def test_a_dispatch_phase_is_kept_without_its_padding() -> None:
+    assert parse_event("workflow_dispatch", SENDER, "3", " build ").dispatch_phase == "build"
+
+
+def test_a_dispatch_keeps_the_type_of_its_sender() -> None:
+    bot = {"sender": {"login": "robot", "type": "Bot"}}
+    trig = parse_event("workflow_dispatch", bot, "3")
+    assert (trig.sender, trig.sender_type) == ("robot", "Bot")
+    assert skip_reason(trig, LabelsConfig()) == "sender robot is a bot"
+
+
+@pytest.mark.parametrize(
+    ("event_name", "payload", "message"),
+    [
+        ("pull_request", {"action": "opened"}, "unsupported event pull_request/opened"),
+        ("pull_request", {}, "unsupported event pull_request/None"),
+        ("issues", {"action": "opened"}, "unsupported event issues/opened"),
+        ("push", {"action": "created"}, "unsupported event push/created"),
+        ("issues", {}, "unsupported event issues/None"),
+    ],
+)
+def test_an_unsupported_event_names_its_kind_and_action(
+    event_name: str, payload: dict[str, object], message: str
+) -> None:
+    with pytest.raises(EventError) as err:
+        parse_event(event_name, payload, None)
+    assert str(err.value) == message

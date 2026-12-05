@@ -1,6 +1,7 @@
 import json
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,9 @@ class FakePage:
 
     def goto(self, url: str, wait_until: str, timeout: float) -> FakeResponse | None:
         self.context.calls.append(("goto", url, wait_until))
+        self.context.goto_timeouts.append(timeout)
+        if self.context.on_goto is not None:
+            self.context.on_goto()
         assert 0 < timeout <= 5_000
         if url.endswith("/broken"):
             raise TimeoutError("Timeout 5000ms exceeded.\n  navigating to /broken")
@@ -59,6 +63,8 @@ class FakeContext:
         self.calls: list[tuple[object, ...]] = []
         self.clock = FakeClock(self)
         self.closed = False
+        self.goto_timeouts: list[float] = []
+        self.on_goto: Callable[[], None] | None = None
 
     def new_page(self) -> FakePage:
         return FakePage(self)
@@ -68,13 +74,16 @@ class FakeContext:
 
 
 class FakeBrowser:
-    def __init__(self, args: list[str]) -> None:
+    def __init__(self, args: list[str], launch_timeout: float, on_goto: Callable[[], None] | None):
         self.args = args
+        self.launch_timeout = launch_timeout
+        self.on_goto = on_goto
         self.contexts: list[FakeContext] = []
         self.closed = False
 
     def new_context(self, **options: Any) -> FakeContext:
         self.contexts.append(FakeContext(options))
+        self.contexts[-1].on_goto = self.on_goto
         return self.contexts[-1]
 
     def close(self) -> None:
@@ -85,9 +94,10 @@ class FakePlaywright:
     def __init__(self) -> None:
         self.browsers: list[FakeBrowser] = []
         self.chromium = self
+        self.on_goto: Callable[[], None] | None = None
 
     def launch(self, args: list[str], timeout: float) -> FakeBrowser:
-        self.browsers.append(FakeBrowser(args))
+        self.browsers.append(FakeBrowser(args, timeout, self.on_goto))
         return self.browsers[-1]
 
     def __enter__(self) -> "FakePlaywright":
@@ -183,3 +193,58 @@ def test_a_page_that_fails_is_logged_and_the_rest_still_shot(
     ]
     assert not (tmp_path / "broken.desktop.status").exists()
     assert all(c.closed for c in playwright.browsers[0].contexts)
+
+
+class FakeTime:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeTime:
+    fake = FakeTime()
+    monkeypatch.setattr(screenshot_exec, "time", fake)
+    return fake
+
+
+def test_every_wait_gets_what_is_left_of_the_shots_budget_and_the_log_says_how_long_it_took(
+    tmp_path: Path,
+    playwright: FakePlaywright,
+    clock: FakeTime,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def goto_takes_half_a_second() -> None:
+        clock.now += 0.5
+
+    playwright.on_goto = goto_takes_half_a_second
+    log = run(tmp_path / "a" / "b", [{"name": "home", "path": "/"}], capsys)
+    (browser,) = playwright.browsers
+    assert browser.launch_timeout == 5000.0
+    for context in browser.contexts:
+        assert context.goto_timeouts == [5000.0]
+        (fonts,) = [c for c in context.calls if c[:2] == ("evaluate", screenshot_exec.FONTS_READY)]
+        assert fonts[2] == 4500.0
+        shot = context.calls[-1][1]
+        assert isinstance(shot, dict) and shot["timeout"] == 4500.0
+    assert log == ["home desktop: ok in 0.5 s (HTTP 200)", "home mobile: ok in 0.5 s (HTTP 200)"]
+
+
+def test_a_budget_already_spent_leaves_every_wait_one_millisecond(
+    tmp_path: Path,
+    playwright: FakePlaywright,
+    clock: FakeTime,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def goto_outlasts_the_budget() -> None:
+        clock.now += 10.0
+
+    playwright.on_goto = goto_outlasts_the_budget
+    run(tmp_path, [{"name": "home", "path": "/"}], capsys)
+    for context in playwright.browsers[0].contexts:
+        (fonts,) = [c for c in context.calls if c[:2] == ("evaluate", screenshot_exec.FONTS_READY)]
+        shot = context.calls[-1][1]
+        assert fonts[2] == 1.0
+        assert isinstance(shot, dict) and shot["timeout"] == 1.0

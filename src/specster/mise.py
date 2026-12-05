@@ -69,6 +69,10 @@ def _set_modes(tree: Path) -> None:
         path.chmod(0o755 if path.is_dir() or mode & 0o111 else 0o644)
 
 
+def _unpacking_failed(error: Exception) -> str:
+    return f"unpacking failed: {type(error).__name__}: {error}"
+
+
 def ensure_mise(timeout_s: float, root: Path = MISE_ROOT, fetch: Fetch = download) -> Path | str:
     """As root, outside any sandbox: the mise binary, downloaded once, or why not."""
     binary = root / "bin" / "mise"
@@ -85,10 +89,12 @@ def ensure_mise(timeout_s: float, root: Path = MISE_ROOT, fetch: Fetch = downloa
     got = hashlib.sha256(data).hexdigest()
     if got != MISE_SHA256:
         return f"the download's sha256 is {got}, expected {MISE_SHA256}"
-    staging: Path | None = None
     try:
         root.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".mise-", dir=root.parent))
+    except OSError as e:
+        return _unpacking_failed(e)
+    try:
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             tar.extractall(staging, filter="data")
         unpacked = staging / "mise"
@@ -98,8 +104,7 @@ def ensure_mise(timeout_s: float, root: Path = MISE_ROOT, fetch: Fetch = downloa
         shutil.rmtree(root, ignore_errors=True)
         unpacked.rename(root)
     except (tarfile.TarError, OSError) as e:
-        return f"unpacking failed: {type(e).__name__}: {e}"
+        return _unpacking_failed(e)
     finally:
-        if staging is not None:
-            shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
     return binary

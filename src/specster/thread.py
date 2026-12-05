@@ -49,7 +49,7 @@ def own_section(body: str) -> str:
 
 def own_text(body: str) -> str:
     text = strip_markers(own_section(body))
-    return re.sub(r"<!-- specster:[^>]*-->", "", text, flags=re.DOTALL).strip()
+    return re.sub(r"<!-- specster:[^>]*-->", "", text).strip()
 
 
 def is_specster(comment: Comment, login: str | None = None) -> bool:
@@ -88,9 +88,8 @@ def build_thread(
     login: str | None = None,
 ) -> Thread:
     nonce = nonce or secrets.token_hex(8)
-    hidden: list[HiddenItem] = []
     title, body = sanitize(issue.title), sanitize(issue.body)
-    hidden += [HiddenItem("issue title", h) for h in title.removed]
+    hidden = [HiddenItem("issue title", h) for h in title.removed]
     hidden += [HiddenItem("issue body", h) for h in body.removed]
     entries = [_entry(issue.author, "author", "issue", f"# {title.text}\n\n{body.text}", nonce)]
     untrusted: list[str] = []

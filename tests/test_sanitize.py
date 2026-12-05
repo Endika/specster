@@ -44,3 +44,15 @@ def test_the_codepoint_list_is_capped_and_says_how_many_it_left_out() -> None:
     assert s.text == ""
     listed = ", ".join(f"U+{0xE0020 + i:05X}" for i in range(20))
     assert s.removed == (f"25 invisible characters: {listed}, ...and 5 more",)
+
+
+def test_exactly_as_many_codepoints_as_the_cap_are_listed_with_no_remainder() -> None:
+    s = sanitize("".join(chr(0xE0020 + i) for i in range(20)))
+    listed = ", ".join(f"U+{0xE0020 + i:05X}" for i in range(20))
+    assert s.removed == (f"20 invisible characters: {listed}",)
+
+
+def test_one_codepoint_over_the_cap_is_reported_as_one_more() -> None:
+    s = sanitize("".join(chr(0xE0020 + i) for i in range(21)))
+    listed = ", ".join(f"U+{0xE0020 + i:05X}" for i in range(20))
+    assert s.removed == (f"21 invisible characters: {listed}, ...and 1 more",)
