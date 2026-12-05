@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 
-import specster
 from specster import isolation
 from specster.git import BOT_EMAIL, Git
 from specster.isolation import (
@@ -189,9 +188,9 @@ def test_daemon_runs_stops_at_the_first_run_that_cannot_fork(tmp_path: Path) -> 
     assert len(runner.calls) == 2
 
 
-def test_docker_socket_check_accepts_a_group_only_socket(short_dir: Path) -> None:
-    path, failures = _docker_socket(short_dir)
-    assert path == short_dir / "docker.sock"
+def test_docker_socket_check_accepts_a_group_only_socket(root_socket_dir: Path) -> None:
+    path, failures = _docker_socket(root_socket_dir)
+    assert path == root_socket_dir / "docker.sock"
     assert failures == []
     assert path.stat().st_mode & 0o777 == 0o660
 
@@ -369,8 +368,10 @@ class Rig:
     daemons: list[Any] = field(default_factory=list)
     daemon_outcome: list[str] | Exception = field(default_factory=list)
     victim_app: str = ""
-    report_edit: Callable[[dict[str, Any]], None] = lambda _report: None
-    outcome: Callable[[dict[str, Any]], RunResult | Exception] = lambda _paths: result(0)
+    report_edit: Callable[[dict[str, Any]], None] = field(default=lambda _report: None)
+    outcome: Callable[[dict[str, Any]], RunResult | Exception] = field(
+        default=lambda _paths: result(0)
+    )
 
     def snapshot(self) -> dict[str, tuple[str, int]]:
         found: dict[str, tuple[str, int]] = {}
@@ -392,8 +393,8 @@ class Rig:
 
 
 @pytest.fixture
-def rig(monkeypatch: pytest.MonkeyPatch, short_dir: Path, dead_pid: int) -> Rig:
-    rig = Rig(short_dir, dead_pid)
+def rig(monkeypatch: pytest.MonkeyPatch, root_socket_dir: Path, dead_pid: int) -> Rig:
+    rig = Rig(root_socket_dir, dead_pid)
     monkeypatch.setenv(CANARY_ENV, CANARY)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(isolation, "Sandbox", lambda *args: FakeSandbox(rig, *args))
@@ -447,7 +448,7 @@ def test_the_probe_cannot_reach_another_slots_tree_or_the_codes_own_dirs(rig: Ri
         ((OTHER_SLOT, 60, 1_000_000, {}), victim, True),
         ((PROBE_SLOT, 60, 1_000_000, {}), probe, True),
     ]
-    package = Path(specster.__file__).parent
+    package = Path(isolation.__file__).parent
     site = Path(sysconfig.get_paths()["purelib"])
     [(argv, cwd, home, label)] = rig.runs
     paths = json.loads(argv[4])

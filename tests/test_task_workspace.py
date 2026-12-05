@@ -393,7 +393,7 @@ def test_a_file_that_appears_between_the_two_opens_is_never_followed(
     raced: list[str] = []
 
     def plant_a_link_after_the_miss(
-        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        path: str, flags: int, mode: int = 0o600, *, dir_fd: int | None = None
     ) -> int:
         if path == "new.py" and not raced:
             raced.append(path)

@@ -5,7 +5,6 @@ from typing import Any
 
 import pytest
 
-import specster.approved
 from specster.approved import (
     BAD_MARKER,
     CANNOT_BUILD,
@@ -438,7 +437,7 @@ def test_a_plan_whose_order_is_not_normalized_is_refused() -> None:
 def test_two_tasks_running_at_once_on_one_file_are_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(specster.approved, "normalize_plan", lambda tasks: (list(tasks), []))
+    monkeypatch.setattr("specster.approved.normalize_plan", lambda tasks: (list(tasks), []))
     refused = load_refusal([TASK, TASK | {"id": "b"}])
     assert refused.message == (f"{CANNOT_BUILD}tasks a and b run at once and both touch app.py")
     assert refused.hint == FRESH
