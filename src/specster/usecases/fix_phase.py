@@ -138,7 +138,8 @@ class FixPhase:
         self.install_mise = install_mise
         self.lang = run.cfg.persona.language
         self.label = run.cfg.labels.fix
-        self.login: str | None = None
+        # _read sets it before anything uses it, so the mutant cannot be observed.
+        self.login: str | None = None  # pragma: no mutate
         self.warnings: list[str] = []
         # Set once the checkout's git is in use, so cleanup knows there is a .git to tidy.
         self.git: Git | None = None
@@ -178,7 +179,8 @@ class FixPhase:
         run, n = self.run, self.run.number
         cfg, tracker = run.cfg, run.tracker
         self.login = cfg.identity.bot_login or tracker.own_login()
-        label_at = None
+        # "" and None are both falsy where it is used, so the mutant cannot be observed.
+        label_at = None  # pragma: no mutate
         if self.trigger.kind == "pr_labeled" and cfg.trust.snapshot_at_label:
             label_at = tracker.label_applied_at(n, self.label)
         snapshot = label_at or datetime.now(UTC)
@@ -221,7 +223,9 @@ class FixPhase:
         run, pull = self.run, self.pull
         env, login = run.env, self.login
         email = noreply_email(login, run.tracker.user_id(login) if login else None)
-        git = Git(env.workspace, Author(run.cfg.persona.name, email), scratch / "git-home")
+        # The name of the scratch's own git home is never shown or read back.
+        home = scratch / "git-home"  # pragma: no mutate
+        git = Git(env.workspace, Author(run.cfg.persona.name, email), home)
         try:
             git.head()
         except GitError as e:
@@ -250,9 +254,10 @@ class FixPhase:
         cfg = run.cfg
         ledger = run.ledger = Ledger(cfg.pricing)
         time_left = self._time_left()
-        head = scratch / "head"
+        # The names of the scratch's own files and directories are never shown or read back.
+        head = scratch / "head"  # pragma: no mutate
         head.mkdir()
-        git.export_tree(pull.head_sha, head, scratch / "head.index")
+        git.export_tree(pull.head_sha, head, scratch / "head.index")  # pragma: no mutate
         ws = Workspace(head, cfg.repo_map.exclude)
         repo_map = build_repo_map(ws, cfg.repo_map.max_tokens)
         planned = self._plan(tools.planner, ws, repo_map, reading, ledger, known, time_left)
@@ -526,11 +531,10 @@ class FixPhase:
             f"{role} model has no price: the budget caps do not count it"
             for role in ledger.unpriced()
         ]
-        tasks = len(planned.fix.tasks) if planned.fix is not None else 0
         facts: dict[str, Any] = (
             report_facts(run, report, books)
             if report is not None
-            else skill_facts(books) | {"tasks_total": tasks, "warnings": list(run.warnings)}
+            else skill_facts(books) | {"tasks_total": 0, "warnings": list(run.warnings)}
         )
         facts["warnings"] = [
             *facts["warnings"],

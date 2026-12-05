@@ -13,6 +13,7 @@ from specster.git import BOT_EMAIL, Author, Git
 from specster.github import Comment, Issue, PullInfo, Review, ReviewComment, ReviewThread
 from specster.llm.base import ChatModel, ToolCall
 from specster.metrics import last_marker
+from specster.render import hint
 from specster.review_input import REPLY_MARKER
 from specster.run import Env, main
 from specster.usecases.context import RunContext
@@ -232,7 +233,8 @@ def test_an_approved_fix_lands_on_the_pull_request_branch_and_answers_the_thread
     assert f"`{pull.head_sha[:7]}` → `{sha[:7]}`" in body
     url = f"{tmp_path}/remote/o/r/pull/5#discussion_r101"
     assert f"| bob: [app.py:1]({url}) | applied in `{sha}` |" in body
-    assert "| `set-a` | done |" in body and "Tests pass on the branch" in body
+    assert "| `set-a` | done |" in body
+    assert "Tests pass on the branch (2 test runs in total).\n\nReview the new commits." in body
     assert "<!-- specster:answered c101 -->" in body
     m = last_marker(body)
     assert m is not None and m.phase == "fix" and m.outcome == "fix_pushed"
@@ -316,6 +318,7 @@ def test_only_trusted_review_written_before_the_label_reaches_the_planner(tmp_pa
     assert (m.comments_included, m.comments_untrusted) == (3, 3)
     assert (m.comments_after_label, m.comments_edited_after_label) == (2, 1)
     assert m.hidden_removed == 1 and tr.issue.labels == ()
+    assert outcome(tmp_path) == "outcome=refused\n"
 
 
 def test_a_planner_must_account_for_every_review_item_once(tmp_path: Path) -> None:
@@ -336,7 +339,7 @@ def test_nothing_to_apply_is_refused_before_any_model_call(tmp_path: Path) -> No
     assert main(e, tr, no_model, lambda *_: b"", timer=lambda: 0.0, identity=unprivileged) == 1
     assert len(tr.posted) == 1 and "Nothing to apply" in tr.posted[0]
     assert "1 from people the trust settings leave out" in tr.posted[0]
-    assert "trust.comments" in tr.posted[0]
+    assert hint("en", "hint_fix_nothing", label="ai-fix") in tr.posted[0]
     assert tr.issue.labels == () and outcome(tmp_path) == "outcome=refused\n"
     assert remote_head(remote, "feature/csv") == pull.head_sha and tr.replies == []
 
@@ -382,9 +385,17 @@ class PushedMeanwhile(FakeTracker):
 
 @pytest.mark.parametrize("tell", [False, True])
 def test_a_push_meanwhile_keeps_theirs_pushes_nothing_and_keeps_the_label(
-    tmp_path: Path, tell: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tell: bool
 ) -> None:
     e, pull, remote = world(tmp_path)
+    attempts: list[str] = []
+    push_update = Git.push_update
+
+    def counted(self: Git, *args: Any, **kwargs: Any) -> bool:
+        attempts.append("push")
+        return push_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "push_update", counted)
     tr = PushedMeanwhile(
         issue=Issue(5, pull.title, pull.body, "ana", "MEMBER", ("ai-fix",)),
         label_events={"ai-fix": LABEL_AT},
@@ -398,7 +409,12 @@ def test_a_push_meanwhile_keeps_theirs_pushes_nothing_and_keeps_the_label(
     assert tr.replies == []
     body = tr.posted[0]
     assert "**The pull request moved while I worked: nothing was pushed**" in body
-    assert "someone pushed to it" in body and "The `ai-fix` label stays on" in body
+    reason = (
+        f"feature/csv is no longer at {pull.head_sha[:12]}: someone pushed to it, "
+        "so these commits would overwrite theirs"
+    )
+    assert f"\n\n{reason}\n\n" in body and "The `ai-fix` label stays on" in body
+    assert len(attempts) == (0 if tell else 1)
     assert "specster:answered" not in body
     assert tr.issue.labels == ("ai-fix",) and outcome(tmp_path) == "outcome=refused\n"
 
@@ -497,6 +513,7 @@ def test_nothing_to_apply_is_worded_for_a_pull_request(tmp_path: Path) -> None:
     assert main(e, tr, no_model, lambda *_: b"", timer=lambda: 0.0, identity=unprivileged) == 1
     assert "**Specster no va a trabajar en esta pull request**" in tr.posted[0]
     assert "issue" not in tr.posted[0].split("<details")[0]
+    assert hint("es", "hint_fix_nothing", label="ai-fix") in tr.posted[0]
 
 
 def test_untrusted_commenters_never_push_the_answered_marker_off_the_last_line(
