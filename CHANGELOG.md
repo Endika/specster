@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/Endika/specster/compare/specster-v1.0.0...specster-v1.0.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **evidence:** close the file descriptor when fstat fails ([7083580](https://github.com/Endika/specster/commit/7083580ebb7b1741909eeb4360bc5c786b6f07f6))
+
 ## [1.0.0](https://github.com/Endika/specster/compare/specster-v0.21.1...specster-v1.0.0) (2026-11-10)
 
 
