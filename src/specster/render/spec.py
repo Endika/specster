@@ -16,7 +16,6 @@ from specster.render.common import (
     _indent,
     _l,
     _links,
-    _no_closing,
     _prose,
     _unescaped,
     _wrap,
@@ -133,7 +132,7 @@ def render_error(message: str, hint: str, ctx: RenderContext) -> str:
         "",
         f"**{lab['fix']}:** {hint}",
     ]
-    return _wrap(_no_closing(ctx), body, "")
+    return _wrap(ctx, body)
 
 
 def render_budget(
@@ -146,7 +145,7 @@ def render_budget(
         "",
         f"${spent_usd:.2f}{extra} of ${cap:.2f}.",
     ]
-    return _wrap(_no_closing(ctx), body, "")
+    return _wrap(ctx, body)
 
 
 def spec_objective(spec_text: str) -> str | None:
@@ -154,7 +153,7 @@ def spec_objective(spec_text: str) -> str | None:
         prefix = f"**{lab['objective']}.** "
         start = spec_text.find(prefix)
         if start != -1:
-            paragraph = spec_text[start + len(prefix) :].split("\n\n", 1)[0].strip()
+            paragraph = spec_text[start + len(prefix) :].partition("\n\n")[0].strip()
             return paragraph or None
     return None
 
@@ -185,4 +184,4 @@ def render_refused(
     ]
     if comments:
         body += ["", *_links(comments)]
-    return _wrap(_no_closing(ctx), body, "")
+    return _wrap(ctx, body)

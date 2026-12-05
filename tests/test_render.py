@@ -1,7 +1,8 @@
 import dataclasses
 import json
 import re
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Literal
 
 import pytest
 
@@ -27,6 +28,7 @@ from specster.render import (
     PullEvidenceView,
     RenderContext,
     fence,
+    hint,
     render_budget,
     render_build,
     render_error,
@@ -38,10 +40,12 @@ from specster.render import (
     render_spec,
     reply_applied,
     reply_declined,
+    reply_unapplied,
     spec_objective,
     spec_title,
 )
-from specster.render.common import BODY_MAX
+from specster.render.common import BODY_MAX, _Cuts, _fit, _kept
+from specster.render.evidence import DIFF_INLINE_MAX, evidence_section
 from specster.sandbox import RunResult
 from specster.schemas import (
     EvidencePage,
@@ -49,6 +53,7 @@ from specster.schemas import (
     EvidenceRequest,
     Finding,
     PlanTask,
+    Question,
     QuestionsResult,
     SpecResult,
 )
@@ -1262,3 +1267,942 @@ def test_an_oversized_pr_body_keeps_the_evidence_it_can_when_the_rest_fits() -> 
     body = render_pr_body(view(evidence=evidence_run(*items)), plain())
     left_out = one_note(body, "evidence requests", 60)
     assert 0 < left_out < 60 and body.count("<summary><code>r") == 60 - left_out
+
+
+FOOTER_OPEN = '<details data-specster="metrics">'
+WOULD_PASS = "the body would pass 60,000 characters"
+PLAIN = PersonaConfig(header=False, closing_line="off")
+
+
+def plain_ctx(metrics: RunMetrics = M, hidden: Any = (), untrusted: Any = ()) -> RenderContext:
+    return RenderContext(PLAIN, metrics, hidden, untrusted)
+
+
+def before_footer(out: str) -> str:
+    head, found, _ = out.partition("\n\n" + FOOTER_OPEN)
+    assert found
+    return head
+
+
+def footer_of(out: str) -> str:
+    return out[out.index(FOOTER_OPEN) : out.index("<!-- specster:metrics")]
+
+
+def footer_for(**fields: Any) -> str:
+    m = RunMetrics(run_id="1", outcome="questions", provider="p", model="m", **fields)
+    return footer_of(render_error("x", "y", plain_ctx(m)))
+
+
+PROVIDER_ROWS = (
+    "| Provider | Model | Input | Cache read | Cache write | Output | Turns |\n"
+    "|---|---|---|---|---|---|---|\n"
+    "| p | m | 0 | 0 | 0 | 0 | 0 |\n"
+)
+COMMENTS = "- Comments: 0 read, 0 untrusted, 0 after the label, 0 edited after it\n"
+
+
+def test_the_spec_footer_lists_files_skills_revision_cuts_and_warnings_exactly() -> None:
+    files = [f"f{i}.py" for i in range(11)]
+    got = footer_for(
+        phase="spec",
+        files_read=files,
+        skills_inlined=["a", "b"],
+        skills_read=["c", "d"],
+        plan_max_parallel=3,
+        revision=True,
+        truncations=["t1"],
+        warnings=["w1"],
+    )
+    assert got == (
+        f"{FOOTER_OPEN}<summary>cost unknown · 0s · m</summary>\n\n"
+        f"{PROVIDER_ROWS}\n"
+        f"- Files read: 11 ({', '.join(files[:10])}, ...)\n"
+        f"{COMMENTS}"
+        "- Hidden content removed: 0\n"
+        "- Skills: 0 available; loaded: a, b; read by the model: c, d\n"
+        "- Plan parallelism: up to 3 tasks at once\n"
+        "- Revision of the previous spec\n"
+        "- Cut: t1\n"
+        "- Warning: w1\n\n"
+        "</details>\n"
+    )
+
+
+def test_the_footer_marks_files_read_only_beyond_the_tenth() -> None:
+    ten = [f"f{i}.py" for i in range(10)]
+    assert f"- Files read: 10 ({', '.join(ten)})\n" in footer_for(phase="spec", files_read=ten)
+
+
+def test_a_footer_with_nothing_read_and_nothing_loaded_says_so() -> None:
+    got = footer_for(phase="fix")
+    assert got == (
+        f"{FOOTER_OPEN}<summary>cost unknown · 0s · m</summary>\n\n"
+        f"{PROVIDER_ROWS}\n"
+        "- Files read: 0\n"
+        f"{COMMENTS}"
+        "- Hidden content removed: 0\n"
+        "- Skills: 0 available; loaded: none; read by the model: none\n\n"
+        "</details>\n"
+    )
+
+
+def test_the_evidence_footer_has_no_comment_counts_and_the_evidence_facts() -> None:
+    got = footer_for(phase="evidence", evidence_items=2, evidence_pages=1, evidence_problems=1)
+    assert got == (
+        f"{FOOTER_OPEN}<summary>cost unknown · 0s · m</summary>\n\n"
+        f"{PROVIDER_ROWS}\n"
+        "- Files read: 0\n"
+        "- Hidden content removed: 0\n"
+        "- Skills: 0 available; loaded: none; read by the model: none\n"
+        "- Evidence: 2 requests and 1 pages captured, 1 sides with a problem\n\n"
+        "</details>\n"
+    )
+
+
+def test_a_build_footer_has_a_row_per_role_and_neither_files_nor_comments() -> None:
+    roles = {
+        "worker": RoleMetrics(
+            provider="p",
+            model="m",
+            cost_usd=1.0,
+            input_tokens=1,
+            cache_read_tokens=2,
+            cache_write_tokens=3,
+            output_tokens=4,
+            turns=5,
+        ),
+        "reviewer": RoleMetrics(provider="p", model="m2"),
+    }
+    got = footer_for(
+        phase="build",
+        roles=roles,
+        tasks_total=3,
+        tasks_done=2,
+        test_runs=5,
+        parallel_used=2,
+        review_rounds=1,
+        cost_usd=1.5,
+        duration_s=61.4,
+    )
+    assert got == (
+        f"{FOOTER_OPEN}<summary>$1.500 · 61s · m</summary>\n\n"
+        "| Role | Provider | Model | Input | Cache read | Cache write | Output | Turns | Cost |\n"
+        "|---|---|---|---|---|---|---|---|---|\n"
+        "| worker | p | m | 1 | 2 | 3 | 4 | 5 | $1.000 |\n"
+        "| reviewer | p | m2 | 0 | 0 | 0 | 0 | 0 | cost unknown |\n\n"
+        "- Skills: 0 available; loaded: none; read by the model: none\n"
+        "- Build: 2 of 3 tasks, 5 test runs, up to 2 workers at once, 1 review rounds\n\n"
+        "</details>\n"
+    )
+
+
+def test_hidden_content_is_listed_with_each_item_cut_to_its_cap_and_the_rest_counted() -> None:
+    items = [
+        HiddenItem("issue body", "a" * 2_500),
+        HiddenItem("comment 2", "b"),
+        HiddenItem("x", ""),
+    ]
+    out = render_error("m", "h", plain_ctx(hidden=items, untrusted=["zed", "amy", "zed"]))
+    assert before_footer(out).split("**How to fix it:** h\n\n", 1)[1] == (
+        '<details data-specster="hidden"><summary>Hidden content removed (3)</summary>\n\n'
+        f"**issue body**\n\n```\n{'a' * 2_000}\n```\n\n"
+        "**comment 2**\n\n```\nb\n```\n\n"
+        "(cut: 500 characters not shown)\n\n"
+        "</details>\n\n"
+        "Comments ignored by the trust filter: amy, zed"
+    )
+
+
+def test_the_hidden_section_is_capped_as_a_whole() -> None:
+    items = [HiddenItem(f"c{i}", "z" * 2_000) for i in range(12)]
+    out = render_error("m", "h", plain_ctx(hidden=items))
+    assert "(cut: 4000 characters not shown)\n\n</details>" in out
+    assert "**c9**" in out and "**c10**" not in out
+
+
+def test_the_closing_line_follows_the_persona_mode() -> None:
+    def tail(**persona: object) -> str:
+        c = RenderContext(PersonaConfig.model_validate(persona), M, (), ())
+        return render_questions(Q, c).split("\n\n" + FOOTER_OPEN)[0].rsplit("\n\n", 1)[1]
+
+    assert tail(closing_line="generated") == "_Back to my crypt._"
+    assert tail(closing_line="fixed", closing_text="  See you @ana  ") == "_See you @ana_"
+    assert tail(closing_line="off").startswith("Answer below")
+    empty = Q.model_copy(update={"closing_line": ""})
+    out = render_questions(empty, RenderContext(PersonaConfig(), M, (), ()))
+    assert "__" not in out and "\n\n" + FOOTER_OPEN in out
+
+
+def test_the_closing_line_sits_between_blank_lines_before_the_footer() -> None:
+    out = render_questions(Q, RenderContext(PersonaConfig(header=False), M, (), ()))
+    assert "\n\n_Back to my crypt._\n\n" + FOOTER_OPEN in out
+
+
+def test_a_header_is_followed_by_a_blank_line() -> None:
+    avatar = PersonaConfig(avatar_url="https://x/a.png", name="Boo")
+    assert render_budget(1, 0, 2, RenderContext(avatar, M, (), ())).startswith(
+        '<img src="https://x/a.png" width="20" height="20" align="top"> **Boo**\n\n**'
+    )
+
+
+def test_a_comment_without_a_closing_argument_never_carries_the_closing_line() -> None:
+    fixed = PersonaConfig(closing_line="fixed", closing_text="Bye")
+    for out in (
+        render_error("m", "h", RenderContext(fixed, M, (), ())),
+        render_budget(1, 0, 2, RenderContext(fixed, M, (), ())),
+        render_refused("m", "h", RenderContext(fixed, M, (), ())),
+    ):
+        assert "_Bye_" not in out
+
+
+def test_inline_code_spans_are_each_kept_verbatim_in_model_prose() -> None:
+    q = Q.model_copy(update={"summary": "a <b> `x<y>` and <i> `p&q` @z end"})
+    out = before_footer(render_questions(q, plain_ctx()))
+    assert "a &lt;b> `x<y>` and &lt;i> `p&q` &#64;z end" in out
+
+
+def test_a_fence_is_three_backticks_for_plain_text_and_one_more_than_the_longest_run() -> None:
+    assert fence("plain") == "```\nplain\n```"
+    assert fence("a ``` b", "py") == "````py\na ``` b\n````"
+    assert fence("``") == "```\n``\n```"
+
+
+def test_an_unknown_language_gives_the_english_hint_and_replies() -> None:
+    assert hint("xx", "fix_reply_applied", shas="abc") == "Applied in abc."
+    assert hint("es", "fix_reply_applied", shas="abc") == "Aplicado en abc."
+    mark = "\n\n<!-- specster:reply -->"
+    assert reply_applied("xx", ["a", "b"]) == f"Applied in a, b.{mark}"
+    assert reply_applied("es", ["a", "b"]) == f"Aplicado en a, b.{mark}"
+    assert reply_unapplied("xx") == f"Not applied: its task changed no files.{mark}"
+    assert reply_unapplied("es") == f"No aplicado: su tarea no cambió ningún fichero.{mark}"
+    assert reply_declined("xx", "no  way") == f"Not applied: no way{mark}"
+    assert reply_declined("es", "no  way") == f"No aplicado: no way{mark}"
+
+
+def test_kept_leaves_a_section_alone_when_it_all_fits_and_notes_what_it_left_out() -> None:
+    notes: list[str] = []
+    assert _kept([1, 2, 3], None, "rows", notes) == [1, 2, 3]
+    assert _kept([1, 2, 3], 3, "rows", notes) == [1, 2, 3]
+    assert notes == []
+    assert _kept([1, 2, 3], 1, "rows", notes) == [1]
+    assert notes == ["2 of 3 rows left out: the body would pass 60,000 characters"]
+
+
+class Fit:
+    """`_fit` over a body made by a function of the cuts, which also counts the renders."""
+
+    def __init__(self, body: Callable[[_Cuts, list[str]], list[str]]) -> None:
+        self.body = body
+        self.cuts: list[_Cuts] = []
+
+    def make(self, cuts: _Cuts, notes: list[str]) -> list[str]:
+        self.cuts.append(cuts)
+        assert len(self.cuts) < 60, "the search does not end"
+        return self.body(cuts, notes)
+
+    def run(self, sizes: dict[str, int], last_line: str = "") -> str:
+        return _fit(plain_ctx(), self.make, sizes, *([last_line] if last_line else []))
+
+
+def overhead() -> int:
+    return len(Fit(lambda _c, _n: ["x"]).run({})) - 1
+
+
+def pad_to(room: int) -> str:
+    return "a" * (BODY_MAX - overhead() - room)
+
+
+def test_a_body_of_exactly_the_limit_is_kept_whole_with_its_test_output() -> None:
+    fit = Fit(lambda c, _n: [pad_to(4), *(["OUT"] if c.output else [])])
+    out = fit.run({})
+    assert len(out) == BODY_MAX and "\nOUT\n" in out and out.endswith("-->")
+    assert len(fit.cuts) == 1
+
+
+def test_a_body_one_over_the_limit_drops_the_test_output_first() -> None:
+    fit = Fit(lambda c, _n: [pad_to(3), *(["OUT"] if c.output else [])])
+    out = fit.run({})
+    assert "OUT" not in out and len(out) == BODY_MAX - 3
+    assert fit.cuts[1].output is False and len(fit.cuts) == 2
+
+
+def test_a_body_that_fits_exactly_once_the_output_is_gone_is_not_cut_further() -> None:
+    items = ["i"] * 50
+
+    def body(c: _Cuts, notes: list[str]) -> list[str]:
+        kept = _kept(items, c.findings, "findings", notes)
+        return [pad_to(100), *(["OUT"] if c.output else []), *kept]
+
+    out = Fit(body).run({"findings": 50})
+    assert len(out) == BODY_MAX and "OUT" not in out
+    assert out.count("\ni") == 50 and "left out" not in out
+
+
+def test_the_largest_cut_that_fits_exactly_is_the_one_kept() -> None:
+    def body(c: _Cuts, _notes: list[str]) -> list[str]:
+        return [pad_to(20), *["i"] * (50 if c.findings is None else c.findings)]
+
+    fit = Fit(body)
+    out = fit.run({"findings": 50})
+    assert len(out) == BODY_MAX and out.count("\ni") == 10 and "Cut:" not in out
+
+
+def test_a_cut_to_nothing_is_kept_when_not_even_one_item_fits() -> None:
+    def body(c: _Cuts, _notes: list[str]) -> list[str]:
+        return [pad_to(1), *["i"] * (50 if c.findings is None else c.findings)]
+
+    out = Fit(body).run({"findings": 50})
+    assert len(out) == BODY_MAX - 1 and "\ni" not in out and "body cut" not in out
+
+
+@pytest.mark.parametrize(
+    ("size", "fits", "kept"),
+    [
+        (4, {0, 1, 3}, 1),
+        (1, {0}, 0),
+        (4, {0, 1, 2, 3, 4}, 4),
+        (4, {0}, 0),
+        (2, {0, 1}, 1),
+    ],
+)
+def test_the_cut_search_probes_the_upper_half_first_and_always_ends(
+    size: int, fits: set[int], kept: int
+) -> None:
+    def body(c: _Cuts, _notes: list[str]) -> list[str]:
+        k = c.findings
+        tag = f"k={k}"
+        return [pad_to(len(tag) + 1 - (k is None or k not in fits)), tag]
+
+    out = Fit(body).run({"findings": size})
+    assert f"\nk={kept}\n" in out
+
+
+def test_every_cuttable_section_is_cut_in_its_turn() -> None:
+    names = ("findings", "unapplied", "evidence", "pages", "rows")
+
+    def body(c: _Cuts, _notes: list[str]) -> list[str]:
+        return [pad_to(5), *("z" * (3 if (u := getattr(c, n)) is None else u) for n in names)]
+
+    fit = Fit(body)
+    out = fit.run(dict.fromkeys(names, 3))
+    assert fit.cuts[-1] == _Cuts(False, 0, 0, 0, 0, 0)
+    assert len(out) == BODY_MAX and "body cut" not in out
+
+
+def test_a_section_the_body_has_no_size_for_is_skipped_not_the_rest() -> None:
+    def body(c: _Cuts, _notes: list[str]) -> list[str]:
+        return [pad_to(2 if c.rows == 0 else -1), str(c.rows)]
+
+    out = Fit(body).run({"rows": 3})
+    assert "\n0\n" in out and "body cut" not in out
+
+
+def hard_cut_body(first: str, second: str) -> Callable[[_Cuts, list[str]], list[str]]:
+    return lambda _c, _n: [first, second, "T1", "T2", "T3"]
+
+
+def test_a_body_nothing_can_shrink_is_cut_in_its_text_and_keeps_its_last_three_lines() -> None:
+    first, second = "a" * 30_000 + "x", "b" * 31_000 + "y"
+    fit = Fit(hard_cut_body(first, second))
+    out = fit.run({}, "LAST")
+    text = first + "\n" + second
+    whole = overhead() + len("\n".join([first, second, "T1", "T2", "T3"])) + len("\nLAST")
+    over = whole - BODY_MAX
+    keep = len(text) - over - 1_000
+    note = f"body cut to its first {keep:,} of {len(text):,} characters: the body would pass 60,000"
+    assert before_footer(out) == text[:keep] + "\n\nT1\nT2\nT3"
+    assert note in footer_of(out) and out.endswith("-->\nLAST")
+    assert len(out) <= BODY_MAX + len("\nLAST")
+
+
+def test_a_hard_cut_whose_tail_alone_is_too_long_keeps_nothing_of_the_text() -> None:
+    out = _fit(plain_ctx(), lambda _c, _n: ["ab", "t" * BODY_MAX, "T2", "T3"], {})
+    assert "body cut to its first 0 of 2 characters" in out
+    assert before_footer(out).startswith("\n\nttt")
+
+
+def test_a_questions_comment_is_laid_out_line_by_line() -> None:
+    q = Q.model_copy(
+        update={
+            "questions": [
+                *Q.questions,
+                Question(question="Which <b> name?", why="@ana asks", options=[]),
+            ]
+        }
+    )
+    assert before_footer(render_questions(q, plain_ctx())) == (
+        "**Before I write the spec, I need a few answers**\n\n"
+        "CSV export for reports.\n\n"
+        "1. **Which separator?**\n"
+        "   Excel ES uses ;\n"
+        "   `;` · `,`\n"
+        "2. **Which &lt;b> name?**\n"
+        "   &#64;ana asks\n\n"
+        "Answer below, then add the `ai-spec` label again."
+    )
+    custom = dataclasses.replace(plain_ctx(), spec_label="my-spec")
+    assert render_questions(Q, custom).count("add the `my-spec` label again.") == 1
+
+
+FULL_SPEC = SpecResult(
+    title="CSV   export",
+    objective="o",
+    in_scope=["i", "j"],
+    out_of_scope=["o"],
+    files=["x.py", "y.py"],
+    approach="p",
+    risks=["r"],
+    test_strategy="t",
+    tasks=[PlanTask(id="a", title="A", description="d", files=["x.py"], acceptance=["ok"])],
+    closing_line="Boo.",
+    changes=["c1", "c2"],
+    evidence=[
+        EvidenceRequest(name="make", method="POST", path="/u", body={"b": 1, "a": 2}, why="y")
+    ],
+    pages=[EvidencePage(name="home", path="/", why="the page")],
+)
+FULL_TASKS = [
+    PlanTask(
+        id="a",
+        title="Two  words\nhere",
+        description="first\n\nsecond",
+        files=["x.py", "y.py"],
+        acceptance=["ok1", "ok2"],
+    ),
+    PlanTask(id="c", title="C", description="d", files=["z.py"], acceptance=["ok"]),
+    PlanTask(
+        id="b", title="B", description="d", files=["x.py"], depends_on=["a", "c"], acceptance=["ok"]
+    ),
+]
+
+
+def test_a_full_spec_is_laid_out_line_by_line() -> None:
+    out = render_spec(FULL_SPEC, FULL_TASKS, ["fx"], plain_ctx())
+    assert before_footer(out) == (
+        "### CSV export\n\n"
+        "**Changes from the previous spec**\n- c1\n- c2\n\n"
+        "**Objective.** o\n\n"
+        "**In scope**\n- i\n- j\n\n"
+        "**Out of scope**\n- o\n\n"
+        "**Files**\n- `x.py`\n- `y.py`\n\n"
+        "**Approach**\n\np\n\n"
+        "**Risks**\n- r\n\n"
+        "**Test strategy**\n\nt\n\n"
+        "#### Plan\n\n"
+        "| Task | Files | Depends on | Level |\n"
+        "|---|---|---|---|\n"
+        "| `a` | `x.py`, `y.py` | — | 0 |\n"
+        "| `c` | `z.py` | — | 0 |\n"
+        "| `b` | `x.py` | `a`, `c` | 1 |\n\n"
+        "**Specster reordered:**\n- fx\n\n"
+        '```mermaid\ngraph TD\n  t_a["Two words here"]\n  t_c["C"]\n  t_b["B"]\n'
+        "  t_a --> t_b\n  t_c --> t_b\n```\n\n"
+        "**Acceptance criteria**\n"
+        "- `a` Two words here\n  first\n\n  second\n  - ok1\n  - ok2\n"
+        "- `c` C\n  d\n  - ok\n"
+        "- `b` B\n  d\n  - ok\n\n"
+        "**Evidence (requests and screenshots, before and after the change)**\n\n"
+        "| Request | | Shows |\n"
+        "|---|---|---|\n"
+        "| `make` | `POST /u` + JSON body | y |\n"
+        "| `home` | `PAGE /` | the page |\n\n"
+        '`make`:\n```json\n{\n "a": 2,\n "b": 1\n}\n```\n\n'
+        "Review the spec. The `ai-build` label will build it."
+    )
+    assert "\n</details>\n<!-- specster:metrics " in out
+
+
+def test_the_plan_marker_sits_on_its_own_last_line_and_the_build_label_is_the_configured_one() -> (
+    None
+):
+    ctx = dataclasses.replace(plain_ctx(), build_label="go")
+    out = render_spec(FULL_SPEC, FULL_TASKS, [], ctx)
+    assert "The `go` label will build it." in out
+    head, _, marker = out.rpartition("\n")
+    assert head.endswith("-->") and marker.startswith("<!-- specster:plan {")
+
+
+def test_a_spec_without_evidence_changes_or_fixes_has_none_of_those_sections() -> None:
+    spec, tasks = spec_and_tasks()
+    assert before_footer(render_spec(spec, tasks, [], plain_ctx())).endswith(
+        "- `b` B\n  d\n  - ok\n\nReview the spec. The `ai-build` label will build it."
+    )
+
+
+def test_error_budget_and_refusal_comments_are_laid_out_line_by_line() -> None:
+    assert before_footer(render_error("bad <x>\n#3", "retry", plain_ctx())) == (
+        "**Specster could not finish this run**\n\n```\nbad <x>\n#3\n```\n\n"
+        "**How to fix it:** retry"
+    )
+    assert before_footer(render_budget(1, 2, 3, plain_ctx())) == (
+        "**Budget for this issue is spent**\n\n$1.00 (+2 runs with unknown cost) of $3.00."
+    )
+    assert before_footer(render_budget(1.5, 0, 3, plain_ctx())).endswith("\n\n$1.50 of $3.00.")
+    assert before_footer(render_refused("m", "h", plain_ctx(), [("a", "u1"), ("b", "u2")])) == (
+        "**Specster will not build this issue**\n\n```\nm\n```\n\n**How to fix it:** h\n\n"
+        "- a: u1\n- b: u2"
+    )
+    assert before_footer(render_refused("m", "h", plain_ctx())).endswith("**How to fix it:** h")
+
+
+def test_the_spec_objective_is_the_first_paragraph_after_the_first_label() -> None:
+    text = "### T\n\n**Objective.** First line\nsame paragraph.\n\nNext\n\n**Objective.** Later"
+    assert spec_objective(text) == "First line\nsame paragraph."
+    assert spec_objective("**Objective.** Only one") == "Only one"
+    assert spec_objective("**Objetivo.** Uno\n\nDos\n\nTres") == "Uno"
+    assert spec_objective("**Objective.** \n\nrest") is None
+    assert spec_objective("### T\n\nno objective at all") is None
+
+
+def capture(status: int | None, **kw: Any) -> Capture:
+    return Capture(status, "application/json", "{}", kw.pop("truncated", False), **kw)
+
+
+def section(run: EvidenceRun, links: dict[str, str] | None = None, **kw: Any) -> list[str]:
+    notes: list[str] = kw.pop("notes", [])
+    out = evidence_section(run, LABELS["en"], links, kw.pop("keep", None), notes, **kw)
+    return "\n".join(out).split("\n")
+
+
+def test_the_evidence_section_says_what_each_request_and_side_did() -> None:
+    same = item("same", json_capture("{}\n"), json_capture("{}\n"))
+    changed = item("chg", json_capture('{"a":1}\n'), json_capture('{"a":2}\n'))
+    failed = EvidenceItem(get("bad", "/bad"), None, capture(None, error="boom"), "")
+    cut = EvidenceItem(get("cut", "/cut"), json_capture("{}\n"), capture(200, truncated=True), "")
+    late = EvidenceItem(get("late", "/late"), capture(200, truncated=True, late=True), None, "")
+    problems = (
+        SideProblem("base", "not ready", "\n  boom  \n"),
+        SideProblem("head", "died", "last X\n"),
+    )
+    run = EvidenceRun((same, changed, failed, cut, late), problems, {})
+    assert section(run, {"folder": "https://f"}) == [
+        "**Before and after**",
+        "",
+        "Full responses and server logs: https://f",
+        "",
+        "- base: not ready",
+        "  <details><summary><code>server-base.log</code></summary>",
+        "",
+        "  ```",
+        "  ",
+        "    boom  ",
+        "  ```",
+        "",
+        "  </details>",
+        "- head: died",
+        "  <details><summary><code>server-head.log</code></summary>",
+        "",
+        "  ```",
+        "  last X",
+        "  ```",
+        "",
+        "  </details>",
+        "",
+        "| Request | | Status | Changed |",
+        "|---|---|---|---|",
+        "| `same` | `GET /same` | 200 → 200 | no |",
+        "| `chg` | `GET /chg` | 200 → 200 | yes |",
+        "| `bad` | `GET /bad` | — → error | no |",
+        "| `cut` | `GET /cut` | 200 → 200 | no |",
+        "| `late` | `GET /late` | 200 → — | no |",
+        "",
+        "- `bad` head request failed: `boom`",
+        "- `cut` head response cut to 64 KB",
+        "- `late` base response cut: it did not end in time",
+        "",
+        "<details><summary><code>chg</code></summary>",
+        "",
+        "```diff",
+        "--- chg (base)",
+        "+++ chg (head)",
+        "@@ -1,2 +1,2 @@",
+        " status: 200",
+        '-{"a":1}',
+        '+{"a":2}',
+        "```",
+        "",
+        "</details>",
+        "",
+    ]
+
+
+@pytest.mark.parametrize("tail", ["\n  boom  \n", "last X\n"])
+def test_a_server_log_tail_loses_only_its_trailing_newlines(tail: str) -> None:
+    problem = SideProblem("base", "r", tail)
+    out = section(EvidenceRun((), (problem,), {}))
+    assert out[5:-3] == ["  ```", *(f"  {x}" for x in tail.rstrip("\n").split("\n")), "  ```"]
+
+
+def test_a_diff_loses_only_its_trailing_newlines_and_keeps_its_fence_language() -> None:
+    diffs = ["+a  \n\n", "+bX\n"]
+    items = tuple(
+        EvidenceItem(get(f"r{i}", "/r"), None, None, diff) for i, diff in enumerate(diffs)
+    )
+    text = "\n".join(section(EvidenceRun(items, (), {})))
+    assert "```diff\n+a  \n```" in text and "```diff\n+bX\n```" in text
+
+
+def test_the_evidence_files_link_names_screenshots_only_when_there_are_pages() -> None:
+    link = {"folder": "https://f"}
+    assert section(EvidenceRun((), (), {}), link)[2] == "Full responses and server logs: https://f"
+    page = PageItem(EvidencePage(name="p", path="/", why="w"), (SHOT_NONE,), (SHOT_NONE,))
+    assert section(EvidenceRun((), (), {}, (page,)), link)[2] == (
+        "Full responses, screenshots and logs: https://f"
+    )
+
+
+SHOT_NONE = Shot("desktop", None, note="n")
+
+
+def test_a_diff_is_cut_in_the_body_only_beyond_four_thousand_characters() -> None:
+    def shown(size: int) -> tuple[list[str], list[str]]:
+        notes: list[str] = []
+        run = EvidenceRun((EvidenceItem(get("r", "/r"), None, None, "d" * size),), (), {})
+        return section(run, notes=notes), notes
+
+    out, notes = shown(DIFF_INLINE_MAX)
+    assert notes == [] and "d" * DIFF_INLINE_MAX in "\n".join(out)
+    out, notes = shown(DIFF_INLINE_MAX + 1)
+    assert notes == [
+        "diff cut to its first 4,000 of 4,001 characters: full diff in the evidence files"
+    ]
+    assert "d" * DIFF_INLINE_MAX in "\n".join(out) and "d" * (DIFF_INLINE_MAX + 1) not in "\n".join(
+        out
+    )
+
+
+def test_pages_are_shown_with_their_shots_notes_and_blank_lines_between() -> None:
+    desk: Literal["desktop"] = "desktop"
+    mob: Literal["mobile"] = "mobile"
+    page = EvidencePage(name="home", path="/", why="w")
+    shown = PageItem(
+        page,
+        (Shot(desk, PNG_MAGIC + b"1"), Shot(mob, None, note="no browser")),
+        (Shot(desk, PNG_MAGIC + b"2"), Shot(mob, None, note="no browser")),
+    )
+    unseen = PageItem(
+        EvidencePage(name="x", path="/x", why="w"),
+        (Shot(desk, None, note="n"), Shot(mob, None, note="n")),
+        (Shot(desk, None, note="n"), Shot(mob, None, note="n")),
+    )
+    links = {"home.base.desktop.png": "https://u/1.png"}
+    assert section(EvidenceRun((), (), {}, (shown, unseen)), links) == [
+        "**Before and after**",
+        "",
+        "**`home`** `/` · Changed: yes",
+        "",
+        "| | Before | After |",
+        "|---|---|---|",
+        '| Desktop | <img src="https://u/1.png" alt="home base desktop" width="400"> '
+        "| screenshot not uploaded |",
+        "| Mobile | no browser | no browser |",
+        "",
+        "**`x`** `/x` · Changed: —",
+        "",
+        "| | Before | After |",
+        "|---|---|---|",
+        "| Desktop | n | n |",
+        "| Mobile | n | n |",
+        "",
+    ]
+
+
+def test_a_page_whose_sides_have_different_shots_is_refused_not_zipped_short() -> None:
+    page = PageItem(EvidencePage(name="p", path="/", why="w"), (SHOT_NONE, SHOT_NONE), (SHOT_NONE,))
+    with pytest.raises(ValueError, match="shorter"):
+        section(EvidenceRun((), (), {}, (page,)))
+
+
+PULL_PLAN = EvidencePlan.model_validate(
+    {
+        "evidence": [{"name": "a", "method": "GET", "path": "/a", "why": "w"}],
+        "pages": [{"name": "home", "path": "/", "why": "pw"}],
+        "why": "<b>reasons</b>",
+    }
+)
+CHANGED = item("chg", json_capture('{"a":1}\n'), json_capture('{"a":2}\n'))
+SHA_A, SHA_B = "a" * 40, "b" * 40
+
+
+def pull_view(**kw: Any) -> PullEvidenceView:
+    return PullEvidenceView(SHA_A, SHA_B, "ai-evidence", **kw)
+
+
+def pull_text(view: PullEvidenceView) -> str:
+    return before_footer(
+        render_pull_evidence(view, plain_ctx(M.model_copy(update={"phase": "evidence"})))
+    )
+
+
+def test_a_pull_request_comment_is_laid_out_line_by_line() -> None:
+    view = pull_view(
+        plan=PULL_PLAN,
+        run=EvidenceRun((CHANGED,), (), {}),
+        links={"folder": "https://f"},
+        note="a <note>",
+        reason="stopped @x",
+    )
+    assert render_pull_evidence(view, plain_ctx()).endswith("-->")
+    assert pull_text(view) == (
+        "**Before and after this pull request**\n\n"
+        "Base `aaaaaaa` → head `bbbbbbb`\n\n"
+        "**What I chose and why**\n\n"
+        "&lt;b>reasons&lt;/b>\n\n"
+        "**Evidence (requests and screenshots, before and after the change)**\n\n"
+        "| Request | | Shows |\n|---|---|---|\n"
+        "| `a` | `GET /a` | w |\n"
+        "| `home` | `PAGE /` | pw |\n\n"
+        "**Before and after**\n\n"
+        "Full responses and server logs: https://f\n\n"
+        "| Request | | Status | Changed |\n|---|---|---|---|\n"
+        "| `chg` | `GET /chg` | 200 → 200 | yes |\n\n"
+        "<details><summary><code>chg</code></summary>\n\n"
+        "```diff\n--- chg (base)\n+++ chg (head)\n@@ -1,2 +1,2 @@\n status: 200\n"
+        '-{"a":1}\n+{"a":2}\n```\n\n</details>\n\n'
+        "stopped &#64;x\n\n"
+        "a &lt;note>\n\n"
+        "Add the `ai-evidence` label again to capture it anew."
+    )
+
+
+def test_a_plan_with_nothing_to_capture_says_so() -> None:
+    plan = EvidencePlan.model_validate({"evidence": [], "why": "docs only"})
+    assert pull_text(pull_view(plan=plan, run=None)) == (
+        "**Before and after this pull request**\n\n"
+        "Base `aaaaaaa` → head `bbbbbbb`\n\n"
+        "**What I chose and why**\n\n"
+        "docs only\n\n"
+        "Nothing to capture: no request or page shows this change.\n\n"
+        "Add the `ai-evidence` label again to capture it anew."
+    )
+
+
+def test_a_plan_whose_capture_never_ran_says_where_to_look_unless_a_reason_is_given() -> None:
+    expected = "Nothing was captured: the warnings in the details below say why.\n\n"
+    text = pull_text(pull_view(plan=PULL_PLAN, run=None))
+    assert text.endswith(
+        f"| `home` | `PAGE /` | pw |\n\n{expected}"
+        "Add the `ai-evidence` label again to capture it anew."
+    )
+    empty = EvidenceRun((), (), {})
+    text = pull_text(pull_view(plan=PULL_PLAN, run=empty))
+    assert expected in text and "**Before and after**" not in text
+    assert expected not in pull_text(pull_view(plan=PULL_PLAN, run=None, reason="stopped"))
+    assert expected not in pull_text(pull_view(plan=EvidencePlan(evidence=[], why="w"), run=None))
+
+
+def test_a_run_with_only_pages_is_still_a_capture() -> None:
+    page = PageItem(EvidencePage(name="p", path="/", why="w"), (SHOT_NONE,), (SHOT_NONE,))
+    text = pull_text(pull_view(plan=None, run=EvidenceRun((), (), {}, (page,))))
+    assert "**`p`** `/` · Changed: —" in text and "Nothing was captured" not in text
+
+
+def test_an_oversized_pull_comment_drops_the_changed_requests_that_do_not_fit() -> None:
+    items = tuple(EvidenceItem(get(f"r{i}", f"/r{i}"), None, None, "d" * 4_000) for i in range(20))
+    out = render_pull_evidence(pull_view(plan=None, run=EvidenceRun(items, (), {})), plain_ctx())
+    kept = out.count("<details><summary><code>")
+    assert 0 < kept < 20 and BODY_MAX - len(out) < 4_300 <= BODY_MAX
+    assert f"- Cut: {20 - kept} of 20 evidence requests left out: {WOULD_PASS}" in out
+    assert "body cut" not in out and len(out) <= BODY_MAX
+
+
+def test_an_oversized_pull_comment_drops_the_pages_that_do_not_fit() -> None:
+    shots = (Shot("desktop", None, note="n" * 400), Shot("mobile", None, note="n" * 400))
+    pages = tuple(
+        PageItem(EvidencePage(name=f"p{i}", path=f"/p{i}", why="w"), shots, shots)
+        for i in range(60)
+    )
+    out = render_pull_evidence(
+        pull_view(plan=None, run=EvidenceRun((), (), {}, pages)), plain_ctx()
+    )
+    kept = out.count("\n**`p")
+    assert 0 < kept < 60 and BODY_MAX - len(out) < 1_700
+    assert f"- Cut: {60 - kept} of 60 pages left out: the body would pass 60,000 characters" in out
+    assert "body cut" not in out and len(out) <= BODY_MAX
+
+
+def task(name: str) -> PlanTask:
+    return PlanTask(id=name, title=name.upper(), description="d", files=["f.py"], acceptance=["x"])
+
+
+def failing(
+    output: str = "FAILED t1\n", exit_code: int | None = 1, timed_out: bool = False
+) -> RunResult:
+    return RunResult(("pytest",), exit_code, output, timed_out, None, 1.0)
+
+
+def fix_report(
+    tasks: list[TaskRecord], final: RunResult | None = None, pending: list[Finding] | None = None
+) -> BuildReport:
+    return BuildReport(
+        "approved",
+        "",
+        tasks,
+        "b" * 40,
+        "h" * 40,
+        final,
+        True,
+        None,
+        pending or [],
+        [],
+        0,
+        2,
+        1,
+        [],
+        [],
+    )
+
+
+FIX_METRICS = BM.model_copy(update={"phase": "fix", "outcome": "fix_pushed"})
+OPEN = [
+    Finding(task_id="a", file="a.py", severity="important", description="fix <it>"),
+    Finding(task_id="a", file="b.py", severity="minor", description="two"),
+    Finding(task_id="b", file="c.py", severity="critical", description="three"),
+]
+FIX_ROWS = [
+    FixRow("bob", "https://x/1", "app.py:3", "applied", "abcdef123 1234567"),
+    FixRow("ann", "https://x/2", "", "planned", "a b"),
+    FixRow("cy", "https://x/3", "f.py", "declined", "no | way"),
+    FixRow("di", "https://x/4", "", "unapplied", ""),
+]
+FIX_TASKS = [
+    TaskRecord(
+        task("a"), "done", commits=[Commit("abcdef123", "feat: a"), Commit("1234567890", "fix: b")]
+    ),
+    TaskRecord(task("b"), "failed", reason="no way", last_tests=failing()),
+    TaskRecord(task("c"), "failed", reason="slow", last_tests=failing("slow\n", None, True)),
+]
+FIX_TABLE = (
+    "| Task | Status | Commit |\n|---|---|---|\n"
+    "| `a` | done | `abcdef1` feat: a<br>`1234567` fix: b |\n"
+    "| `b` | failed: no way | — |\n"
+    "| `c` | failed: slow | — |\n\n"
+)
+
+
+def fix_text(view: FixView) -> str:
+    return before_footer(render_fix(view, plain_ctx(FIX_METRICS)))
+
+
+def test_a_fix_that_was_not_approved_lists_its_items_tests_and_open_findings() -> None:
+    view = FixView(
+        "not_approved",
+        "feat/x",
+        "o" * 40,
+        None,
+        "ai-fix",
+        fix_report(FIX_TASKS, failing(), OPEN),
+        FIX_ROWS,
+        reason="because <b>",
+        marker="MARK",
+    )
+    assert fix_text(view) == (
+        "**The reviewer did not approve the fix: nothing was pushed**\n\n"
+        "Head `ooooooo`\n\n"
+        "| Review item | Status |\n|---|---|\n"
+        "| bob: [app.py:3](https://x/1) | applied in `abcdef123`, `1234567` |\n"
+        "| ann: [review](https://x/2) | planned in `a`, `b` |\n"
+        "| cy: [f.py](https://x/3) | not applied: no \\| way |\n"
+        "| di: [review](https://x/4) | not applied: its task changed no files |\n\n"
+        f"{FIX_TABLE}"
+        "**Tests:** Tests fail on the branch (exit 1).\n\n```\nFAILED t1\n\n```\n\n"
+        "**Findings still open**\n"
+        "- `a`\n  - important `a.py`: fix &lt;it>\n  - minor `b.py`: two\n"
+        "- `b`\n  - critical `c.py`: three\n\n"
+        "because &lt;b>\n\n"
+        "Add the `ai-fix` label again to try again."
+    )
+    assert render_fix(view, plain_ctx(FIX_METRICS)).endswith("-->\nMARK")
+
+
+def test_a_pushed_fix_shows_each_failed_tasks_last_run_and_no_open_findings() -> None:
+    view = FixView(
+        "pushed",
+        "feat/x",
+        "o" * 40,
+        "n" * 40,
+        "ai-fix",
+        fix_report(FIX_TASKS, None, OPEN),
+        FIX_ROWS[:1],
+    )
+    assert fix_text(view) == (
+        "**Review applied on `feat/x`**\n\n"
+        "`ooooooo` → `nnnnnnn`\n\n"
+        "| Review item | Status |\n|---|---|\n"
+        "| bob: [app.py:3](https://x/1) | applied in `abcdef123`, `1234567` |\n\n"
+        f"{FIX_TABLE}"
+        "Last test run of `b` failed (exit 1).\n\n```\nFAILED t1\n\n```\n\n"
+        "Last test run of `c` timed out.\n\n```\nslow\n\n```\n\n"
+        "Review the new commits. Each thread has a reply; resolving them is up to you."
+    )
+
+
+def test_a_fix_without_items_or_report_is_just_its_status_range_and_next_step() -> None:
+    view = FixView("declined", "feat/x", "o" * 40, None, "ai-fix", None, [])
+    assert fix_text(view) == (
+        "**Nothing to change: no review item was applied**\n\n"
+        "Head `ooooooo`\n\n"
+        "Each thread has a reply with the reason; resolving them is up to you."
+    )
+
+
+def oversized_fix(**kw: Any) -> tuple[str, int]:
+    view = FixView("not_approved", "feat/x", "o" * 40, None, "ai-fix", **kw)
+    out = render_fix(view, plain_ctx(FIX_METRICS))
+    assert len(out) <= BODY_MAX and "body cut" not in out
+    return out, BODY_MAX - len(out)
+
+
+def test_an_oversized_fix_drops_the_test_output_and_then_the_review_items_it_must() -> None:
+    rows = [
+        FixRow(f"u{i}", f"https://x/{i}", "app.py", "declined", "reason " * 12) for i in range(700)
+    ]
+    out, spare = oversized_fix(report=fix_report(FIX_TASKS[:1], failing("o" * 3_000)), rows=rows)
+    kept = out.count("](https://x/")
+    assert 0 < kept < 700 and spare < 250
+    cut = [x for x in out.split("\n") if x.startswith("- Cut: ")]
+    assert cut == [
+        f"- Cut: {700 - kept} of 700 review items left out: the body would pass 60,000 characters",
+        "- Cut: test output left out: the body would pass 60,000 characters",
+    ]
+    assert "FAILED" not in out and "o" * 100 not in out
+
+
+def test_an_oversized_fix_drops_the_output_of_each_failed_task() -> None:
+    tasks = [
+        TaskRecord(task(f"t{i}"), "failed", reason="r", last_tests=failing("o" * 3_000))
+        for i in range(30)
+    ]
+    out, _ = oversized_fix(report=fix_report(tasks), rows=[])
+    cut = [x for x in out.split("\n") if x.startswith("- Cut: ")]
+    assert cut == [
+        f"- Cut: test output of t{i} left out: the body would pass 60,000 characters"
+        for i in range(30)
+    ]
+    assert "Last test run of `t29` failed (exit 1)." in out and "o" * 100 not in out
+
+
+def test_an_oversized_fix_drops_task_rows() -> None:
+    tasks = [
+        TaskRecord(task(f"t{i}"), "done", commits=[Commit("abcdef123", "feat: " + "s" * 80)])
+        for i in range(800)
+    ]
+    out, spare = oversized_fix(report=fix_report(tasks), rows=[])
+    kept = out.count("\n| `t")
+    assert 0 < kept < 800 and spare < 300
+    assert (
+        f"- Cut: {800 - kept} of 800 task rows left out: the body would pass 60,000 characters"
+        in out
+    )
+
+
+def test_an_oversized_fix_drops_open_findings_last() -> None:
+    many = [
+        Finding(task_id="a", file="a.py", severity="minor", description="word " * 40)
+        for _ in range(450)
+    ]
+    out, spare = oversized_fix(report=fix_report(FIX_TASKS[:1], failing(), many), rows=[])
+    kept = out.count("  - minor `a.py`")
+    assert 0 < kept < 450 and spare < 300
+    cut = f"- Cut: {450 - kept} of 450 pending findings left out: {WOULD_PASS}"
+    assert cut in out

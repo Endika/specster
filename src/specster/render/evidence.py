@@ -4,7 +4,7 @@ import html
 from collections.abc import Mapping, Sequence
 
 from specster.closing import rewrite_references
-from specster.evidence import Capture, EvidenceRun, PageItem, Shot
+from specster.evidence import Capture, EvidenceItem, EvidenceRun, PageItem, Shot
 from specster.render.common import _NONE, _cell, _code, _code_cell, _kept, _prose, fence
 
 DIFF_INLINE_MAX = 4_000
@@ -52,10 +52,8 @@ def _pages(
 ) -> list[str]:
     out: list[str] = []
     for page in pages:
-        compared = any(
-            b.png is not None and h.png is not None
-            for b, h in zip(page.base, page.head, strict=True)
-        )
+        pairs = list(zip(page.base, page.head, strict=True))
+        compared = any(b.png is not None and h.png is not None for b, h in pairs)
         changed = lab["evidence_yes" if page.changed else "evidence_no"] if compared else _NONE
         out += [
             f"**`{_code(page.page.name)}`** `{_code(page.page.path)}`"
@@ -64,13 +62,17 @@ def _pages(
             f"| | {lab['evidence_before']} | {lab['evidence_after']} |",
             "|---|---|---|",
         ]
-        for b, h in zip(page.base, page.head, strict=True):
+        for b, h in pairs:
             out.append(
                 f"| {lab['evidence_' + b.viewport]} | {_shot(page, 'base', b, lab, links)} "
                 f"| {_shot(page, 'head', h, lab, links)} |"
             )
         out.append("")
     return out
+
+
+def changed_items(run: EvidenceRun) -> list[EvidenceItem]:
+    return [item for item in run.items if item.changed]
 
 
 def evidence_section(
@@ -128,8 +130,7 @@ def evidence_section(
     if said:
         out += [*(f"- {s}" for s in said), ""]
     out += _pages(_kept(run.pages, keep_pages, "pages", notes), lab, links or {})
-    changed = [item for item in run.items if item.changed]
-    for item in _kept(changed, keep, "evidence requests", notes):
+    for item in _kept(changed_items(run), keep, "evidence requests", notes):
         diff = item.diff
         if len(diff) > DIFF_INLINE_MAX:
             notes.append(
