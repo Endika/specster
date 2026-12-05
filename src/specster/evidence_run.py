@@ -123,7 +123,8 @@ class EvidenceCapture:
                 )
 
             def shoot(side: Side) -> tuple[dict[str, tuple[Shot, ...]], str]:
-                assert browser is not None and preview is not None
+                # Narrows the types for mypy; shoot is passed only when a browser exists.
+                assert browser is not None and preview is not None  # pragma: no mutate
                 return self._shoot(sandbox, browser, preview, pages, side, homes[side])
 
             # The app is on loopback: an HTTP(S)_PROXY from the runner must not catch it.

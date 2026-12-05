@@ -72,7 +72,11 @@ def install(timeout_s: float, root: Path = BROWSER_ROOT, uv: str = "uv") -> Brow
     root.mkdir(mode=0o755, parents=True, exist_ok=True)
     for name, argv in steps:
         left = deadline - time.monotonic()
-        code, tail = _step(argv, root, env, left) if left > 0 else (None, "")
+        if left > 0:
+            code, tail = _step(argv, root, env, left)
+        else:
+            # A timeout never reads the tail.
+            code, tail = None, ""  # pragma: no mutate
         if code is None:
             return f"the browser install timed out after {timeout_s:g} s, at {name}"
         if isinstance(code, OSError):
@@ -111,5 +115,5 @@ def _step(
             proc.wait()
         size = out.seek(0, os.SEEK_END)
         out.seek(max(0, size - 4 * _TAIL_CHARS))
-        tail = " ".join(out.read().decode("utf-8", errors="replace").split())[-_TAIL_CHARS:]
+        tail = " ".join(out.read().decode(errors="replace").split())[-_TAIL_CHARS:]
     return code, tail
