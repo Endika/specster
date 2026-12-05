@@ -1,9 +1,14 @@
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 
+import specster.approved
 from specster.approved import (
+    BAD_MARKER,
+    CANNOT_BUILD,
     GITHUB_ACTIONS_LOGIN,
     ApprovedSpec,
     BuildRefused,
@@ -333,3 +338,251 @@ def test_marker_with_a_name_repeated_across_evidence_and_pages_is_refused() -> N
     page = [{"name": "list-users", "path": "/", "why": "x"}]
     with pytest.raises(BuildRefused, match="not unique"):
         loaded(spec_comment_body(SPEC, evidence=EVIDENCE, pages=page, validate=False))
+
+
+FRESH = "Add `ai-spec` again for a fresh spec."
+
+
+def plan_body(payload: Any) -> str:
+    base = spec_comment_body(SPEC)
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    marker = f"<!-- specster:plan {text} sha256={hashlib.sha256(text.encode()).hexdigest()} -->"
+    return base[: base.rindex("<!-- specster:plan ")] + marker
+
+
+def load_refusal(payload: Any) -> BuildRefused:
+    with pytest.raises(BuildRefused) as e:
+        loaded(plan_body(payload))
+    return e.value
+
+
+def evidence(i: int) -> dict[str, Any]:
+    return EVIDENCE[0] | {"name": f"e{i}"}
+
+
+def page(i: int) -> dict[str, Any]:
+    return PAGES[0] | {"name": f"p{i}"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tasks": "nope", "evidence": []},
+        {"tasks": [TASK], "evidence": None},
+        {"tasks": [TASK], "evidence": [], "pages": "nope"},
+    ],
+)
+def test_a_marker_whose_parts_are_not_lists_is_refused_with_the_fresh_spec_hint(
+    payload: Any,
+) -> None:
+    refused = load_refusal(payload)
+    assert (refused.message, refused.hint) == (BAD_MARKER, FRESH)
+
+
+def test_a_comment_without_a_plan_marker_is_refused_with_the_fresh_spec_hint() -> None:
+    with pytest.raises(BuildRefused) as e:
+        loaded("no marker here")
+    assert (e.value.message, e.value.hint) == (BAD_MARKER, FRESH)
+
+
+def test_a_task_id_over_the_cap_is_refused_and_one_at_the_cap_is_kept() -> None:
+    long_id = "a" * 41
+    refused = load_refusal([TASK | {"id": long_id}])
+    assert refused.message == (
+        f"{CANNOT_BUILD}task id `{long_id}` is longer than 40 characters; run ai-spec again"
+    )
+    assert refused.hint == FRESH
+    assert loaded(plan_body([TASK | {"id": "a" * 40}])).tasks[0].id == "a" * 40
+
+
+def test_a_task_that_fails_validation_is_refused_with_the_fresh_spec_hint() -> None:
+    refused = load_refusal([{"id": "a"}])
+    assert refused.message.startswith(CANNOT_BUILD) and refused.hint == FRESH
+
+
+def test_more_than_ten_evidence_requests_and_pages_are_refused_and_ten_are_kept() -> None:
+    eleven = {
+        "tasks": [TASK],
+        "evidence": [evidence(i) for i in range(6)],
+        "pages": [page(i) for i in range(5)],
+    }
+    refused = load_refusal(eleven)
+    assert refused.message == (
+        f"{CANNOT_BUILD}it lists 11 evidence requests and pages; the limit is 10"
+    )
+    assert refused.hint == FRESH
+    ten = {"tasks": [TASK], "evidence": [], "pages": [page(i) for i in range(10)]}
+    assert len(loaded(plan_body(ten)).pages) == 10
+
+
+def test_repeated_evidence_and_page_names_are_refused_with_the_fresh_spec_hint() -> None:
+    refused = load_refusal(
+        {"tasks": [TASK], "evidence": [evidence(1)], "pages": [page(1) | {"name": "e1"}]}
+    )
+    assert refused.message == f"{CANNOT_BUILD}evidence and page names are not unique"
+    assert refused.hint == FRESH
+
+
+def test_an_unsafe_task_path_is_named_in_the_refusal() -> None:
+    refused = load_refusal([TASK | {"files": ["app.py", "../x"]}])
+    assert refused.message == f"{CANNOT_BUILD}unsafe path ../x"
+    assert refused.hint == FRESH
+
+
+def test_a_plan_whose_order_is_not_normalized_is_refused() -> None:
+    refused = load_refusal([TASK, TASK | {"id": "b"}])
+    assert refused.message == f"{CANNOT_BUILD}its order is not normalized"
+    assert refused.hint == FRESH
+
+
+def test_two_tasks_running_at_once_on_one_file_are_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(specster.approved, "normalize_plan", lambda tasks: (list(tasks), []))
+    refused = load_refusal([TASK, TASK | {"id": "b"}])
+    assert refused.message == (f"{CANNOT_BUILD}tasks a and b run at once and both touch app.py")
+    assert refused.hint == FRESH
+
+
+def test_the_loaded_spec_carries_the_digest_of_its_marker() -> None:
+    payload = [TASK]
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    assert loaded(plan_body(payload)).sha256 == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_comments_after_ignores_only_specsters_own_comments_when_the_login_is_known() -> None:
+    marker = "<!-- specster:note -->"
+    other_app = Comment(2, "other[bot]", "Bot", "MEMBER", marker, T0 + timedelta(1), T0)
+    own = bot_comment(3, marker, T0 + timedelta(2))
+    got = comments_after([other_app, own], T0, ISSUE, TrustConfig(), login="specster[bot]")
+    assert [c.id for c in got] == [2]
+
+
+def test_comments_after_needs_a_change_strictly_after_the_snapshot() -> None:
+    created_at = human(2, T0)
+    edited_at = Comment(3, "bea", "User", "MEMBER", "b", T0 - timedelta(1), T0)
+    assert comments_after([created_at, edited_at], T0, ISSUE, TrustConfig()) == []
+
+
+def test_comments_after_until_is_inclusive_and_covers_late_edits() -> None:
+    until = T0 + timedelta(hours=2)
+    at_until = human(2, until)
+    edited_at_until = Comment(3, "bea", "User", "MEMBER", "b", T0 + timedelta(hours=1), until)
+    got = comments_after([at_until, edited_at_until], T0, ISSUE, TrustConfig(), until)
+    assert [c.id for c in got] == [3, 2]
+    late_edit = Comment(
+        4, "bea", "User", "MEMBER", "b", T0 + timedelta(hours=1), T0 + timedelta(hours=5)
+    )
+    later = human(5, T0 + timedelta(hours=1, minutes=30))
+    got = comments_after([late_edit, later], T0, ISSUE, TrustConfig(), until)
+    assert [c.id for c in got] == [5]
+
+
+def test_the_github_actions_warning_is_exact() -> None:
+    assert identity_warnings(GITHUB_ACTIONS_LOGIN) == [
+        "Specster posts as github-actions[bot], and so does every workflow in this repository, "
+        "so any of them could post a spec; use a GitHub App for builds"
+    ]
+
+
+def spec_at(at: datetime = T0) -> Comment:
+    return bot_comment(1, spec_comment_body(SPEC), at)
+
+
+def test_refusal_texts_are_exact() -> None:
+    spec = spec_at()
+    questions = bot_comment(
+        2, spec_comment_body(SPEC, outcome="questions"), T0 + timedelta(minutes=5)
+    )
+    edited = Comment(1, "specster[bot]", "Bot", "NONE", spec.body, T0, T0 + timedelta(minutes=2))
+    cases = [
+        (
+            refusal(comments=[spec], login=None),
+            "Specster's bot login is unknown, so its own spec cannot be told from a forged one",
+            "Set identity.bot_login to your Specster bot's login, e.g. specster-endika[bot].",
+        ),
+        (
+            refusal(comments=[]),
+            "There is no approved spec on this issue",
+            "Add `ai-spec` and wait for a spec before adding `ai-build`.",
+        ),
+        (
+            refusal(comments=[spec, questions]),
+            "Specster posted a newer questions comment after the spec",
+            "Answer it and add `ai-spec` again; add `ai-build` once a new spec is posted.",
+        ),
+        (
+            refusal(comments=[spec], label_at=T0 - timedelta(minutes=1)),
+            "The `ai-build` label was added before the spec was posted",
+            "Review the spec, then add `ai-build` again.",
+        ),
+        (
+            refusal(comments=[spec], edited=T0 + timedelta(minutes=1)),
+            "The issue body was edited after the spec",
+            "Add `ai-spec` again so the spec covers the edit.",
+        ),
+        (
+            refusal(comments=[edited]),
+            "The spec comment was edited after Specster posted it",
+            "Add `ai-spec` again for a fresh spec.",
+        ),
+        (
+            refusal(comments=[spec, human(3, T0 + timedelta(minutes=3))]),
+            "There are requested changes the spec does not include",
+            "Add `ai-spec` again to fold them into the spec, then `ai-build`.",
+        ),
+    ]
+    for got, message, hint in cases:
+        assert (got.message, got.hint) == (message, hint)
+
+
+def test_label_and_body_edit_times_equal_to_the_spec_time_are_accepted() -> None:
+    spec, _ = check([spec_at()], label_at=T0, edited=T0)
+    assert spec.tasks[0].id == "a"
+
+
+def test_a_spec_that_fails_to_load_gets_the_hint_with_the_configured_label() -> None:
+    trailing = bot_comment(1, spec_comment_body(SPEC) + "\ntrailing", T0)
+    with pytest.raises(BuildRefused) as e:
+        approved_spec(
+            ISSUE,
+            [trailing],
+            TrustConfig(),
+            LabelsConfig(spec="my-spec"),
+            BuildConfig(),
+            None,
+            None,
+            login="specster[bot]",
+        )
+    assert (e.value.message, e.value.hint) == (BAD_MARKER, "Add `my-spec` again for a fresh spec.")
+
+
+def test_workflow_and_config_refusals_are_exact() -> None:
+    with pytest.raises(BuildRefused) as e:
+        approve_with([".github/workflows/ci.yml"], BuildConfig())
+    assert e.value.message == (
+        f"{CANNOT_BUILD}.github/workflows/ci.yml is a workflow file, and a pushed workflow "
+        "runs with the repository's secrets"
+    )
+    assert e.value.hint == (
+        "Set build.allow_workflow_changes: true to build it anyway, or add `ai-spec` again "
+        "for a plan that leaves workflows alone."
+    )
+    with pytest.raises(BuildRefused) as e:
+        approve_with([".github/specster/config.yml"], BuildConfig())
+    assert e.value.message == (
+        f"{CANNOT_BUILD}.github/specster/config.yml is Specster's own configuration, and a "
+        "merged change there reconfigures every later run"
+    )
+    assert e.value.hint == (
+        "Set build.allow_config_changes: true to build it anyway, or add `ai-spec` again "
+        "for a plan that leaves it alone."
+    )
+
+
+def test_a_trusted_comment_from_another_app_after_the_spec_still_refuses() -> None:
+    other = Comment(
+        3, "other[bot]", "Bot", "MEMBER", "<!-- specster:note -->", T0 + timedelta(minutes=3), T0
+    )
+    r = refusal(comments=[spec_at(), other])
+    assert [c.id for c in r.comments] == [3]
