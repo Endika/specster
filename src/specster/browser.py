@@ -105,9 +105,8 @@ def _step(
             return e, ""
         code: int | None = None
         try:
-            code = proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            pass
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                code = proc.wait(timeout=timeout_s)
         finally:
             # Also whatever it left running, such as apt-get under Playwright's installer.
             with contextlib.suppress(ProcessLookupError, PermissionError):
