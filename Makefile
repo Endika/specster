@@ -21,8 +21,9 @@ types:
 test:
 	$(RUN) pytest -q
 
+# MUTANTS narrows the run to some mutmut name globs; the mutants left out are "not checked".
 mutation:
-	$(RUN) mutmut run
-	test -z "$$($(RUN) mutmut results)"
+	$(RUN) mutmut run $(MUTANTS)
+	test -z "$$($(RUN) mutmut results | grep -v ': not checked$$')"
 
 check: lint format-check types test
