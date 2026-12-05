@@ -16,3 +16,4 @@ jobs:
     with:
       python-version: "3.12"
       python-versions: '["3.12", "3.13", "3.14"]'
+      mutation-shards: 20
