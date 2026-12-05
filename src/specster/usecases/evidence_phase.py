@@ -84,21 +84,20 @@ class EvidencePhase:
     def __init__(
         self,
         run: RunContext,
-        trigger: Trigger,
+        # Unused: run.py builds this phase and FixPhase through one call.
+        _trigger: Trigger,
         pull: PullInfo,
         pulls: PullTracker,
         make_model: Callable[[ModelConfig], ChatModel],
-        fetch: Fetch,
+        _fetch: Fetch,
         identity: Callable[[int], Identity | None],
         install_browser: Installer = install,
         install_mise: MiseInstaller = ensure_mise,
     ) -> None:
         self.run = run
-        self.trigger = trigger
         self.pull = pull
         self.pulls = pulls
         self.make_model = make_model
-        self.fetch = fetch
         self.identity = identity
         self.install_browser = install_browser
         self.install_mise = install_mise
@@ -163,7 +162,9 @@ class EvidencePhase:
         """The checkout's git with the pull request's base and head in it, then locked down."""
         run, pull = self.run, self.pull
         env = run.env
-        git = Git(env.workspace, Author(run.cfg.persona.name, BOT_EMAIL), scratch / "git-home")
+        # Any name does, as long as it differs from the scratch's other entries.
+        home = scratch / "git-home"  # pragma: no mutate
+        git = Git(env.workspace, Author(run.cfg.persona.name, BOT_EMAIL), home)
         try:
             git.head()
         except GitError as e:
@@ -240,9 +241,11 @@ class EvidencePhase:
         cfg = run.cfg
         preview = cfg.build.preview
         assert preview is not None
-        head = scratch / "head"
+        # Any names do, as long as they differ from the scratch's other entries.
+        head = scratch / "head"  # pragma: no mutate
+        index = scratch / "head.index"  # pragma: no mutate
         head.mkdir()
-        git.export_tree(pull.head_sha, head, scratch / "head.index")
+        git.export_tree(pull.head_sha, head, index)
         ws = Workspace(head, cfg.repo_map.exclude)
         repo_map = build_repo_map(ws, cfg.repo_map.max_tokens)
         user, hidden, cuts = pull_block(pull, files, secrets.token_hex(8))
@@ -370,14 +373,11 @@ class EvidencePhase:
         env = self.run.env
         folder = f"pr-{self.run.number}"
         files = evidence_files(evidence)
+        # Any name does, as long as it differs from the scratch's other entries.
+        workdir = scratch / "evidence-branch"  # pragma: no mutate
         try:
             sha = publish(
-                git,
-                f"{env.server_url}/{env.repo}.git",
-                env.token,
-                folder,
-                files,
-                scratch / "evidence-branch",
+                git, f"{env.server_url}/{env.repo}.git", env.token, folder, files, workdir
             )
         except (GitError, EvidenceBranchError, GitHubError, OSError) as e:
             log(f"could not upload the evidence files: {e}")
