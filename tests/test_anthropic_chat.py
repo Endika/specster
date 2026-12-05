@@ -6,7 +6,7 @@ import httpx2
 import pytest
 
 from specster.llm.anthropic_chat import AnthropicChat
-from specster.llm.base import ModelRefusal, ToolResult, ToolSpec
+from specster.llm.base import ModelRefusal, ToolResult, ToolSpec, Usage
 
 TOOLS = [ToolSpec("lookup", "Look up.", {"type": "object", "properties": {}})]
 
@@ -112,7 +112,7 @@ def test_tool_round_trip_replays_assistant_content_verbatim() -> None:
 
     second = session.send([ToolResult("toolu_1", "blue")], user_text="now submit")
     assert second.text == "done"
-    assert second.usage.cache_read_tokens == 0
+    assert second.usage == Usage(3, 0, 0, 2)
 
     sent = server.requests[1]
     assert sent["messages"][1] == {"role": "assistant", "content": [THINKING, TEXT, TOOL_USE]}
@@ -143,6 +143,13 @@ def test_request_caches_the_context_block_and_never_forces_a_tool() -> None:
     assert "tool_choice" not in sent
     assert "output_config" not in sent
     assert sent["stream"] is True
+    assert (sent["model"], sent["max_tokens"]) == ("claude-test", 256)
+    assert sent["messages"] == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}],
+        }
+    ]
 
 
 def test_effort_is_sent_as_output_config() -> None:
@@ -171,6 +178,21 @@ def test_refusal_raises_with_the_stop_details() -> None:
     session = AnthropicChat(server.client(), "anthropic", "m", 256, None).start("s", "c", "u", [])
     with pytest.raises(ModelRefusal, match="not this one"):
         session.send()
+
+
+def test_refusal_without_details_says_refused() -> None:
+    server = FakeAnthropic([{"content": [], "stop_reason": "refusal", "usage": USAGE}])
+    session = AnthropicChat(server.client(), "anthropic", "m", 256, None).start("s", "c", "u", [])
+    with pytest.raises(ModelRefusal) as raised:
+        session.send()
+    assert str(raised.value) == "refused"
+
+
+def test_text_blocks_are_joined_without_a_separator() -> None:
+    blocks = [{"type": "text", "text": "ab"}, {"type": "text", "text": "cd"}]
+    server = FakeAnthropic([{"content": blocks, "stop_reason": "end_turn", "usage": USAGE}])
+    session = AnthropicChat(server.client(), "anthropic", "m", 256, None).start("s", "c", "u", [])
+    assert session.send().text == "abcd"
 
 
 def test_only_the_newest_message_carries_a_cache_breakpoint() -> None:
