@@ -7,9 +7,10 @@ specster.build.xǁ_Buildǁ_attempt__mutmut_38                           # only t
 specster.build.xǁ_Buildǁ_attempt__mutmut_39                           # only tested for truth: None acts as False
 specster.config.x__reviewer_default__mutmut_3                         # ModelConfig's default model is the same one
 specster.event.x_parse_event__mutmut_50                               # typing.cast does nothing at runtime
+specster.evidence.x__read_regular__mutmut_17                          # os.fdopen reads closefd for truth
 specster.evidence.x__too_deep__mutmut_11                              # only tested for truth: None acts as False
 specster.evidence.x__too_deep__mutmut_3                               # only tested for truth: None acts as False
-specster.evidence.x__with_status__mutmut_20                           # a redundant bound: the read already stops at the cap
+specster.evidence.x__with_status__mutmut_13                           # a redundant bound: the read already stops at the cap
 specster.evidence.x_capture__mutmut_13                                # httpx reads follow_redirects for truth
 specster.evidence.x_normalize__mutmut_21                              # json.dumps reads ensure_ascii for truth
 specster.git.xǁGitǁremote_head__mutmut_29                             # the line holds one tab, so partition and rpartition agree
