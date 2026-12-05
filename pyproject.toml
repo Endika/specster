@@ -69,6 +69,7 @@ timeout_multiplier = 3.0
 
 [dependency-groups]
 dev = [
+    "pytest-cov>=7",
     "mutmut==3.10.0",
     "mypy>=2.3.1",
     "pytest>=9.1.1",
@@ -76,3 +77,9 @@ dev = [
     "ruff>=0.16.8",
     "types-pyyaml>=6.0.12.20260906",
 ]
+
+[tool.coverage.run]
+source = ["src/specster"]
+
+[tool.coverage.report]
+fail_under = 92

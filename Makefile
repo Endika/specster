@@ -1,6 +1,6 @@
 RUN := uv run --locked
 
-.PHONY: install lint format format-check types test mutation check
+.PHONY: install lint format format-check types test test-cov mutation check
 
 install:
 	uv sync --locked
@@ -22,6 +22,9 @@ test:
 	$(RUN) pytest -q
 
 # MUTANTS narrows the run to some mutmut name globs; the mutants left out are "not checked".
+test-cov:
+	$(RUN) pytest --cov --cov-report=term-missing
+
 mutation:
 	$(RUN) mutmut run $(MUTANTS)
 	test -z "$$($(RUN) mutmut results | grep -v ': not checked$$')"
