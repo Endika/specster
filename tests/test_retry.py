@@ -40,3 +40,9 @@ def test_backoff_is_capped_at_thirty_seconds() -> None:
     with pytest.raises(RuntimeError):
         with_retries(lambda: _raise(RuntimeError("503")), lambda _: True, 8, sleeps.append)
     assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+
+
+def test_no_attempts_is_a_programming_error() -> None:
+    with pytest.raises(AssertionError) as raised:
+        with_retries(lambda: "never", lambda _: True, 0)
+    assert str(raised.value) == "unreachable"

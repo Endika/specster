@@ -7,7 +7,7 @@ from opentelemetry.trace import StatusCode
 
 from specster.config import ModelConfig
 from specster.github import Issue
-from specster.llm.base import ChatModel, ToolCall, ToolResult, Turn
+from specster.llm.base import ChatModel, ToolCall, ToolResult, ToolSpec, Turn
 from specster.llm.traced import TracedModel
 from specster.run import main
 from tests.fakes import FakeTracker, ScriptBook, ScriptedModel, bot_comment, spec_comment_body
@@ -154,6 +154,21 @@ def test_the_traced_model_hands_back_the_same_turns(spans: Spans) -> None:
     turn = model.start("s", "c", "u", []).send()
     assert turn.text == "hello" and inner.received == [()]
     assert [s.name for s in spans()] == ["chat fake-1"]
+
+
+def test_the_traced_model_forwards_every_argument_to_the_inner_session() -> None:
+    inner = ScriptedModel(["hello"])
+    tool = ToolSpec("lookup", "Look up.", {"type": "object"})
+    session = TracedModel(inner, "fake", "fake-1").start("sys", "ctx", "usr", [tool])
+    session.send([ToolResult("c1", "blue")], user_text="nudge")
+    assert (inner.system, inner.context, inner.user_text, inner.tools) == (
+        "sys",
+        "ctx",
+        "usr",
+        [tool],
+    )
+    assert inner.received == [(ToolResult("c1", "blue"),)]
+    assert inner.nudges == ["nudge"]
 
 
 class BrokenTracker(FakeTracker):
