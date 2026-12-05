@@ -1,9 +1,13 @@
 import os
+import stat
+import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from specster.workspace import FILE_MAX_BYTES, TaskWorkspace, ToolError
+from tests.fakes import unix_socket
 
 
 def ws(tmp_path: Path) -> TaskWorkspace:
@@ -100,7 +104,7 @@ def test_a_parent_swapped_for_a_symlink_after_construction_is_refused(tmp_path: 
     w = TaskWorkspace(root, [], ["pkg/new.py"])
     (root / "pkg").rmdir()
     (root / "pkg").symlink_to(outside)
-    with pytest.raises(ToolError, match="pkg is a symlink"):
+    with pytest.raises(ToolError, match=r"^pkg/new\.py: pkg is a symlink$"):
         w.write_file("pkg/new.py", "n = 1\n")
     assert list(outside.iterdir()) == [] and w.changes == {}
 
@@ -163,3 +167,241 @@ def test_specsters_own_config_is_refused_unless_allowed(
     ws = TaskWorkspace(tmp_path, [], [path], allow_config=True, config_path=config_path)
     ws.write_file(path, "x: 1\n")
     assert (tmp_path / path).read_text() == "x: 1\n"
+
+
+@pytest.fixture
+def no_umask() -> Iterator[None]:
+    old = os.umask(0)
+    yield
+    os.umask(old)
+
+
+@pytest.mark.usefixtures("no_umask")
+def test_new_files_and_directories_get_the_usual_modes_whatever_the_umask(tmp_path: Path) -> None:
+    w = TaskWorkspace(tmp_path, [], ["pkg/sub/new.py"])
+    w.write_file("pkg/sub/new.py", "n = 1\n")
+    assert stat.S_IMODE((tmp_path / "pkg").stat().st_mode) == 0o755
+    assert stat.S_IMODE((tmp_path / "pkg" / "sub").stat().st_mode) == 0o755
+    assert stat.S_IMODE((tmp_path / "pkg" / "sub" / "new.py").stat().st_mode) == 0o644
+
+
+def test_building_the_workspace_creates_nothing_on_disk(tmp_path: Path) -> None:
+    TaskWorkspace(tmp_path, [], ["pkg/sub/new.py"])
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_nested_task_file_is_read_and_written_by_its_own_name(tmp_path: Path) -> None:
+    (tmp_path / "pkg" / "sub").mkdir(parents=True)
+    (tmp_path / "pkg" / "sub" / "f.py").write_text("old\n")
+    w = TaskWorkspace(tmp_path, [], ["pkg/sub/f.py"])
+    assert w.original("pkg/sub/f.py") == b"old\n"
+    w.write_file("pkg/sub/f.py", "new\n")
+    assert (tmp_path / "pkg" / "sub" / "f.py").read_text() == "new\n"
+    assert w.originals == {"pkg/sub/f.py": b"old\n"}
+
+
+def test_a_file_where_a_directory_should_be_is_named_as_such(tmp_path: Path) -> None:
+    (tmp_path / "pkg").write_text("a file\n")
+    w = TaskWorkspace(tmp_path, [], ["pkg/new.py"])
+    for act in (lambda: w.original("pkg/new.py"), lambda: w.write_file("pkg/new.py", "x")):
+        with pytest.raises(ToolError) as e:
+            act()
+        assert str(e.value) == "pkg/new.py: pkg is not a directory"
+
+
+def test_a_failing_cleanup_close_does_not_hide_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = TaskWorkspace(tmp_path, [], ["pkg/new.py"])
+    (tmp_path / "pkg").write_text("a file\n")
+    real = os.close
+    failed: list[int] = []
+
+    def close_then_fail(fd: int) -> None:
+        real(fd)
+        if not failed:
+            failed.append(fd)
+            raise OSError("close failed")
+
+    monkeypatch.setattr(os, "close", close_then_fail)
+    with pytest.raises(ToolError, match="pkg is not a directory"):
+        w.write_file("pkg/new.py", "x")
+    assert failed
+
+
+def test_a_symlink_in_place_of_a_task_file_is_refused_when_reading_its_original(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "other.py").write_text("x = 1\n")
+    (tmp_path / "app.py").symlink_to(tmp_path / "other.py")
+    w = TaskWorkspace(tmp_path, [], ["app.py"])
+    with pytest.raises(ToolError) as e:
+        w.original("app.py")
+    assert str(e.value) == "app.py: app.py is a symlink"
+
+
+def test_a_refusal_that_cannot_be_stat_ed_names_the_error_that_caused_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def gone(*_args: object, **_kwargs: object) -> os.stat_result:
+        raise FileNotFoundError("vanished")
+
+    monkeypatch.setattr(os, "stat", gone)
+    refusal = TaskWorkspace._refused("pkg/f.py", "f.py", 0, PermissionError(13, "no"), "file")
+    assert str(refusal) == "pkg/f.py: f.py: PermissionError"
+
+
+def test_a_socket_in_place_of_a_task_file_is_not_a_regular_file(tmp_path: Path) -> None:
+    unix_socket(tmp_path / "app.py", 0o600)
+    w = TaskWorkspace(tmp_path, [], ["app.py"])
+    with pytest.raises(ToolError) as e:
+        w.original("app.py")
+    assert str(e.value) == "app.py: app.py is not a regular file"
+    (tmp_path / "pkg").mkdir()
+    w = TaskWorkspace(tmp_path, [], ["pkg/new.py"])
+    unix_socket(tmp_path / "pkg" / "new.py", 0o600)
+    with pytest.raises(ToolError) as e:
+        w.write_file("pkg/new.py", "x")
+    assert str(e.value) == "pkg/new.py: new.py is not a regular file"
+
+
+def test_a_fifo_in_place_of_a_task_file_is_not_a_regular_file_when_reading_its_original(
+    tmp_path: Path,
+) -> None:
+    os.mkfifo(tmp_path / "app.py")
+    w = TaskWorkspace(tmp_path, [], ["app.py"])
+    with pytest.raises(ToolError) as e:
+        w.original("app.py")
+    assert str(e.value) == "app.py: not a regular file"
+
+
+def test_a_fifo_with_a_reader_is_still_not_a_regular_file(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    (tmp_path / "app.py").unlink()
+    os.mkfifo(tmp_path / "app.py")
+    reader = os.open(tmp_path / "app.py", os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(ToolError) as e:
+            w.write_file("app.py", "x")
+    finally:
+        os.close(reader)
+    assert str(e.value) == "app.py: not a regular file"
+
+
+@pytest.mark.parametrize("path", ["{long}/f.py", "pkg/{long}"])
+def test_an_os_error_that_leaves_nothing_to_inspect_is_named_by_its_type(
+    tmp_path: Path, path: str
+) -> None:
+    long = "a" * 300
+    (tmp_path / "pkg").mkdir()
+    path = path.format(long=long)
+    with pytest.raises(ToolError) as e:
+        TaskWorkspace(tmp_path, [], [path]).original(path)
+    assert str(e.value) == f"{path}: {long}: OSError"
+
+
+def test_an_os_error_on_creating_a_file_is_named_by_its_type(tmp_path: Path) -> None:
+    name = "a" * 300
+    w = TaskWorkspace(tmp_path, [], [f"pkg/{name}"])
+    with pytest.raises(ToolError) as e:
+        w.write_file(f"pkg/{name}", "x")
+    assert str(e.value) == f"pkg/{name}: {name}: OSError"
+
+
+def test_a_path_that_slips_into_the_writable_list_is_still_refused(tmp_path: Path) -> None:
+    (tmp_path / "root").mkdir()
+    for path in ("../escape.py", "..", "/etc/escape.py"):
+        w = TaskWorkspace(tmp_path / "root", [], [path])
+        with pytest.raises(ToolError, match="not a file of this task"):
+            w.write_file(path, "x")
+    assert list(tmp_path.iterdir()) == [tmp_path / "root"]
+
+
+def test_the_refusal_lists_what_the_task_may_write(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    with pytest.raises(ToolError) as e:
+        w.write_file("other.py", "x")
+    assert str(e.value) == (
+        "other.py: not a file of this task; you can write only: app.py, pkg/new.py"
+    )
+
+
+def test_editing_a_file_that_does_not_exist_says_so(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    with pytest.raises(ToolError) as e:
+        w.edit_file("pkg/new.py", "a", "b")
+    assert str(e.value) == "pkg/new.py: no such file; use write_file to create it"
+
+
+def test_editing_a_file_that_is_not_utf8_says_so(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_bytes(b"\xff\xfe")
+    w = TaskWorkspace(tmp_path, [], ["app.py"])
+    with pytest.raises(ToolError) as e:
+        w.edit_file("app.py", "a", "b")
+    assert str(e.value) == "app.py: not UTF-8 text; use write_file"
+
+
+def test_an_edit_that_grows_the_file_past_the_limit_names_the_file(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    with pytest.raises(ToolError) as e:
+        w.edit_file("app.py", "a = 1", "x" * FILE_MAX_BYTES)
+    assert str(e.value) == "app.py: larger than 2 MB"
+
+
+def test_a_file_of_exactly_the_size_limit_can_be_written(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    assert w.write_file("app.py", "x" * FILE_MAX_BYTES) == f"wrote app.py ({FILE_MAX_BYTES} bytes)"
+
+
+def test_a_write_counts_one_and_replaces_a_longer_file_with_empty_content(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    assert w.writes == 0
+    w.write_file("app.py", "")
+    assert w.writes == 1 and (tmp_path / "app.py").read_bytes() == b""
+    w.write_file("app.py", "short\n")
+    assert w.writes == 2 and (tmp_path / "app.py").read_text() == "short\n"
+
+
+def test_a_rewrite_moves_the_mtime_exactly_one_second_past_a_later_one(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    future = time.time_ns() + 3_600_000_000_000
+    os.utime(tmp_path / "app.py", ns=(future, future))
+    w.write_file("app.py", "a = 2\n")
+    assert (tmp_path / "app.py").stat().st_mtime_ns == future + 1_000_000_000
+
+
+def test_a_new_file_keeps_its_own_mtime(tmp_path: Path) -> None:
+    w = ws(tmp_path)
+    w.write_file("pkg/new.py", "n = 1\n")
+    assert (tmp_path / "pkg" / "new.py").stat().st_mtime_ns <= time.time_ns()
+
+
+def test_the_excludes_reach_the_workspace_listing(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("a\n")
+    (tmp_path / "skip.py").write_text("s\n")
+    assert TaskWorkspace(tmp_path, ["skip.py"], ["app.py"]).files() == ["app.py"]
+
+
+def test_a_file_that_appears_between_the_two_opens_is_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside.py"
+    root = tmp_path / "root"
+    root.mkdir()
+    w = TaskWorkspace(root, [], ["new.py"])
+    real = os.open
+    raced: list[str] = []
+
+    def plant_a_link_after_the_miss(
+        path: str, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if path == "new.py" and not raced:
+            raced.append(path)
+            os.symlink(outside, path, dir_fd=dir_fd)
+            raise FileNotFoundError
+        return real(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", plant_a_link_after_the_miss)
+    with pytest.raises(ToolError, match=r"new\.py is a symlink"):
+        w.write_file("new.py", "evil")
+    assert not outside.exists() and raced

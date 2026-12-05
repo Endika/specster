@@ -140,7 +140,8 @@ def _lease_lost(porcelain: str, ref: str) -> bool:
     """Whether the push's only failure is the ref moving away from the expected value."""
     for line in porcelain.splitlines():
         flag, _, rest = line.partition("\t")
-        target, _, status = rest.partition("\t")
+        # `rest` holds exactly one tab, so partition and rpartition agree.
+        target, _, status = rest.partition("\t")  # pragma: no mutate
         if flag == "!" and target.endswith(f":{ref}"):
             return "(stale info)" in status or (
                 "[remote rejected]" in status
@@ -159,7 +160,8 @@ class Git:
         self._trusted: dict[Path, None] = {repo.resolve(): None}
 
     def trust(self, path: Path) -> None:
-        self._trusted[path.resolve()] = None
+        # The dict is an ordered set: its values are never read.
+        self._trusted[path.resolve()] = None  # pragma: no mutate
 
     def argv(self, *args: str) -> list[str]:
         safe = [a for p in self._trusted for a in ("-c", f"safe.directory={p}")]
@@ -323,7 +325,8 @@ class Git:
 
         def values(key: str) -> list[str]:
             out = self._exec((*base, "--get-all", key), None, None, ())
-            return out.stdout.splitlines() if out.returncode == 0 else []
+            # A failed --get-all prints nothing, so both branches give [].
+            return out.stdout.splitlines() if out.returncode == 0 else []  # pragma: no mutate
 
         for key in dict.fromkeys(listing.stdout.splitlines()):
             if _INCLUDE_KEYS.match(key):
@@ -351,7 +354,8 @@ class Git:
         if value.startswith("~"):
             report.append(f"{skipped}: home-relative, not resolved")
             return
-        target = Path(value) if Path(value).is_absolute() else owner.parent / value
+        # An absolute value replaces the parent in the join.
+        target = owner.parent / value
         if target.is_symlink():
             report.append(f"{skipped}: a symlink, not followed")
         elif not target.is_file():
