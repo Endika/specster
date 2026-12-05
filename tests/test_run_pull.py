@@ -1,16 +1,31 @@
 import dataclasses
 import json
+import shutil
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
 import pytest
 
-from specster.config import ModelConfig
-from specster.github import GitHubError, Issue, PullInfo
+from specster.config import (
+    BudgetConfig,
+    Config,
+    IdentityConfig,
+    LabelsConfig,
+    ModelConfig,
+    PersonaConfig,
+)
+from specster.git import Git
+from specster.github import Comment, GitHubError, Issue, PullInfo
 from specster.llm.base import ChatModel
-from specster.metrics import extract_markers
+from specster.metrics import RunMetrics, encode_marker, extract_markers, last_marker
 from specster.run import Env, main
-from tests.fakes import FakeTracker, make_repo
+from specster.sandbox import Identity, SandboxError
+from specster.usecases import pull_request
+from specster.usecases.context import NO_CHECKOUT, Failure, RunContext
+from specster.usecases.pull_request import check_host, known_spend, open_pull
+from tests.fakes import FakeTracker, make_repo, unix_socket
 
 CONFIG = ".github/specster/config.yml"
 OPEN = PullInfo(
@@ -220,3 +235,290 @@ def test_a_checkout_without_the_default_branch_fails_closed(tmp_path: Path) -> N
     assert go(e, tr) == 1
     assert "not at main, which was not fetched" in tr.posted[0]
     assert outcome(tmp_path) == "outcome=refused\n"
+
+
+READ_HINT = "Comprueba que el token puede leer pull requests y vuelve a poner la etiqueta `go-fix`."
+
+
+def plain_env(workspace: Path, out: Path) -> Env:
+    return Env(
+        workspace=workspace,
+        event_name="pull_request",
+        event_path=workspace / "event.json",
+        repo="o/r",
+        run_id="45",
+        token="t",
+        config_path=CONFIG,
+        dispatch_issue=None,
+        api_url="",
+        graphql_url="",
+        skills_token=None,
+        secrets={},
+        output_path=out,
+    )
+
+
+def spanish_run(
+    e: Env, tr: FakeTracker, bot_login: str | None = None, cap: float | None = 8.0
+) -> RunContext:
+    cfg = Config(
+        persona=PersonaConfig(language="es"),
+        labels=LabelsConfig(fix="go-fix"),
+        identity=IdentityConfig(bot_login=bot_login),
+        budget=BudgetConfig(max_usd_per_issue=cap),
+    )
+    return RunContext(e, tr, cfg, 5, 0.0, lambda: 0.0, "fix")
+
+
+def failure_of(call: Callable[[], object]) -> Failure:
+    with pytest.raises(Failure) as raised:
+        call()
+    return raised.value
+
+
+class BrokenDefault(FakeTracker):
+    error: Exception = GitHubError("x", 500)
+
+    def default_branch(self) -> str:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [GitHubError("rate limited", 429), httpx.ConnectError("connection refused")]
+)
+def test_an_unreadable_default_branch_fails_with_the_cause_and_a_hint(
+    tmp_path: Path, error: Exception
+) -> None:
+    tr = BrokenDefault(issue=Issue(5, "t", "b", "ana", "MEMBER", ("go-fix",)))
+    tr.error = error
+    failure = failure_of(lambda: open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr))
+    assert failure.message == f"could not read the default branch: {type(error).__name__}: {error}"
+    assert failure.hint == READ_HINT
+
+
+@pytest.mark.parametrize(
+    "error", [GitHubError("not found", 404), httpx.ConnectError("connection refused")]
+)
+def test_an_unreadable_pull_request_fails_with_the_cause_and_a_hint(
+    tmp_path: Path, error: Exception
+) -> None:
+    tr = BrokenPulls(issue=Issue(5, "t", "b", "ana", "MEMBER", ("go-fix",)))
+    tr.error = error
+    failure = failure_of(lambda: open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr))
+    assert failure.message == (f"could not read pull request #5: {type(error).__name__}: {error}")
+    assert failure.hint == READ_HINT
+
+
+def test_a_workspace_that_is_not_a_checkout_fails_with_the_checkout_hint(tmp_path: Path) -> None:
+    tr = tracker("go-fix")
+    run = spanish_run(plain_env(tmp_path, tmp_path / "out.txt"), tr)
+    failure = failure_of(lambda: open_pull(run, tr))
+    assert failure.message == NO_CHECKOUT
+    assert failure.hint == "A\u00f1ade actions/checkout antes de Specster."
+
+
+def test_a_checkout_off_the_default_tip_says_where_both_are_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e = env(tmp_path, "go-fix")
+    git = make_repo(tmp_path / "unused", {"a": ""})
+    workspace = ["-C", str(e.workspace)]
+    tip = git.run(*workspace, "rev-parse", "HEAD").strip()
+    git.run(*workspace, "commit", "-q", "--no-verify", "--allow-empty", "-m", "feat: ahead")
+    head = git.run(*workspace, "rev-parse", "HEAD").strip()
+    spies: list[Git] = []
+
+    class SpyGit(Git):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, log_argv=True, **kwargs)  # type: ignore[arg-type]
+            spies.append(self)
+
+    removed: list[tuple[object, object]] = []
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Path, ignore_errors: bool = False) -> None:
+        removed.append((path, ignore_errors))
+        real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(pull_request, "Git", SpyGit)
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    tr = tracker("go-fix")
+    assert open_pull(spanish_run(e, tr), tr) == 1
+    assert f"The checkout is at {head[:12]}, not at the tip of main ({tip[:12]})" in tr.posted[0]
+    assert "Haz checkout de la rama por defecto en el workflow" in tr.posted[0]
+    assert "vuelve a poner la etiqueta `go-fix`." in tr.posted[0]
+    (spy,) = spies
+    assert spy.home.name == "git-home"
+    verify = ["rev-parse", "--verify", "--quiet", "--end-of-options"]
+    assert any(argv[-5:] == [*verify, "refs/remotes/origin/main^{commit}"] for argv in spy.argv_log)
+    assert removed == [(spy.home.parent, True)] and not spy.home.parent.exists()
+
+
+def test_a_head_on_the_default_branch_is_refused_in_the_language_and_label(
+    tmp_path: Path,
+) -> None:
+    tr = tracker("go-fix", dataclasses.replace(OPEN, head_ref="main"))
+    assert open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr, pushes=True) == 1
+    assert (
+        "Pull request #5 comes from `main`, the default branch: `go-fix` never pushes"
+        in (tr.posted[0])
+    )
+    assert "No se ha ejecutado nada. `go-fix` solo sube commits a la rama propia" in tr.posted[0]
+    assert "y vuelve a poner la etiqueta `go-fix`." in tr.posted[0]
+
+
+def test_an_unreadable_branch_protection_fails_with_the_cause_and_a_hint(tmp_path: Path) -> None:
+    tr = tracker("go-fix")
+    tr.protected_error = "forbidden"
+    failure = failure_of(
+        lambda: open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr, pushes=True)
+    )
+    assert (
+        failure.message == "could not read whether feature/csv is protected: GitHubError: forbidden"
+    )
+    assert failure.hint == READ_HINT
+
+
+@pytest.mark.parametrize(
+    ("pull", "hint"),
+    [
+        (
+            dataclasses.replace(OPEN, head_repo="fork/r"),
+            "Specster solo trabaja con pull requests desde una rama de este repositorio. "
+            "Sube la rama aqu\u00ed y abre la pull request desde ella.",
+        ),
+        (
+            dataclasses.replace(OPEN, state="closed"),
+            "Reabre la pull request y vuelve a poner la etiqueta `go-fix`.",
+        ),
+        (
+            dataclasses.replace(OPEN, draft=True),
+            "Marca la pull request como lista para revisi\u00f3n y vuelve a poner la etiqueta "
+            "`go-fix`.",
+        ),
+    ],
+)
+def test_a_refused_pull_request_says_how_to_fix_it_in_the_configured_language(
+    tmp_path: Path, pull: PullInfo, hint: str
+) -> None:
+    tr = tracker("go-fix", pull)
+    assert open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr) == 1
+    assert hint in tr.posted[0]
+
+
+def test_a_pull_request_that_passes_every_check_is_returned(tmp_path: Path) -> None:
+    tr = tracker("go-fix")
+    assert open_pull(spanish_run(env(tmp_path, "go-fix"), tr), tr, pushes=True) == OPEN
+    assert tr.posted == []
+
+
+ROOT_MESSAGE = (
+    "the build phase runs tests as unprivileged sandbox uids and must start as root, "
+    "as the Docker action does"
+)
+
+
+def host_run(tmp_path: Path) -> RunContext:
+    return spanish_run(plain_env(tmp_path, tmp_path / "out.txt"), tracker("go-fix"))
+
+
+def test_an_unprivileged_host_fails_with_the_root_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("specster.sandbox.os.geteuid", lambda: 1000)
+    asked: list[int] = []
+
+    def identity(slot: int) -> Identity:
+        asked.append(slot)
+        return Identity(61000, 61000)
+
+    failure = failure_of(lambda: check_host(host_run(tmp_path), identity))
+    assert failure.message == ROOT_MESSAGE
+    assert failure.hint == (
+        "Lanza la fase de construcci\u00f3n con la acci\u00f3n de Docker (arranca como root); "
+        "mira docs/build.md."
+    )
+    assert len(asked) == 1
+
+
+def test_a_docker_socket_any_user_can_reach_fails_with_the_label_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock = unix_socket(tmp_path / "docker.sock", 0o666)
+    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", sock)
+    failure = failure_of(lambda: check_host(host_run(tmp_path), lambda _slot: None))
+    assert failure.message.startswith(f"{sock} is readable or writable by a sandbox uid, so a")
+    assert failure.hint == (
+        "No se ha ejecutado nada. Quita el montaje del socket de Docker o restringe su modo y "
+        "vuelve a poner la etiqueta `go-fix`."
+    )
+
+
+def test_a_private_docker_socket_and_no_sandbox_identity_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", unix_socket(tmp_path / "d.sock", 0o600))
+    check_host(host_run(tmp_path), lambda _slot: None)
+
+
+def test_the_host_check_only_asks_for_root_when_an_identity_exists(tmp_path: Path) -> None:
+    def refused(_slot: int) -> Identity:
+        raise SandboxError("no slot")
+
+    failure = failure_of(lambda: check_host(host_run(tmp_path), refused))
+    assert failure.message == "no slot"
+
+
+def spend_comment(author: str, kind: str, cost: float | None, id: int = 1) -> Comment:
+    marker = RunMetrics(run_id="r", outcome="spec", provider="a", model="m", cost_usd=cost)
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    return Comment(id, author, kind, "NONE", encode_marker(marker), at, at)
+
+
+def spending_run(tmp_path: Path, comments: list[Comment], **kwargs: object) -> RunContext:
+    tr = FakeTracker(
+        issue=Issue(5, "t", "b", "ana", "MEMBER", ("go-fix",)),
+        comments=comments,
+        login="other[bot]",
+    )
+    return spanish_run(plain_env(tmp_path, tmp_path / "out.txt"), tr, **kwargs)  # type: ignore[arg-type]
+
+
+def test_known_spend_counts_only_the_configured_bots_runs(tmp_path: Path) -> None:
+    comments = [
+        spend_comment("app[bot]", "Bot", 1.0, 1),
+        spend_comment("other[bot]", "Bot", 2.0, 2),
+        spend_comment("app[bot]", "Bot", None, 3),
+    ]
+    run = spending_run(tmp_path, comments, bot_login="app[bot]")
+    assert known_spend(run) == 1.0
+    assert run.warnings == [
+        "identity.bot_login is app[bot] but the token acts as other[bot]; "
+        "Specster won't recognise its own comments",
+        "1 previous runs have unknown cost and are not counted in the budget",
+    ]
+
+
+def test_known_spend_falls_back_to_the_token_login(tmp_path: Path) -> None:
+    comments = [spend_comment("other[bot]", "Bot", 3.0), spend_comment("app[bot]", "Bot", 5.0, 2)]
+    assert known_spend(spending_run(tmp_path, comments)) == 3.0
+
+
+def test_a_spend_at_the_cap_reports_the_budget_and_stops(tmp_path: Path) -> None:
+    comments = [spend_comment("app[bot]", "Bot", 1.0), spend_comment("app[bot]", "Bot", None, 2)]
+    run = spending_run(tmp_path, comments, bot_login="app[bot]", cap=1.0)
+    assert known_spend(run) is None
+    tr = run.tracker
+    assert isinstance(tr, FakeTracker) and len(tr.posted) == 1
+    assert "$1.00 (+1 runs with unknown cost) of $1.00." in tr.posted[0]
+    marker = last_marker(tr.posted[0])
+    assert marker is not None and marker.cost_usd == 0.0
+    assert marker.outcome == "budget_exhausted" and marker.warnings == run.warnings
+    assert run.final is not None and run.final[0] == "budget_exhausted"
+    assert run.final[1] is not None and run.final[1].outcome == "budget_exhausted"
+    assert tr.issue.labels == ()
+
+
+def test_a_spend_under_the_cap_is_returned_untouched(tmp_path: Path) -> None:
+    run = spending_run(tmp_path, [spend_comment("other[bot]", "Bot", 0.5)], cap=1.0)
+    assert known_spend(run) == 0.5 and run.final is None

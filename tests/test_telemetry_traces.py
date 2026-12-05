@@ -185,5 +185,6 @@ def test_an_unexpected_error_marks_the_root_without_its_message(
     root = one(spans(), "specster.run")
     assert root.status.status_code is StatusCode.ERROR and not root.events
     assert attrs(root)["error.type"] == "LookupError"
+    assert root.instrumentation_scope is not None and root.instrumentation_scope.name == "specster"
     assert attrs(root)["specster.outcome"] == "error"
     assert "secret-ish" not in repr(attrs(root)) + str(root.status.description)

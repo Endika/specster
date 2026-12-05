@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import re
 import subprocess
@@ -9,14 +10,18 @@ from typing import Any
 
 import pytest
 import yaml
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.trace import StatusCode
 
-from specster.config import ModelConfig, TrustConfig
+from specster import run as run_module
+from specster.config import Config, ModelConfig, TrustConfig
 from specster.github import Comment, Issue
 from specster.llm.base import ChatModel, ToolCall, ToolResult, ToolSpec, Turn
 from specster.llm.factory import build_chat_model
 from specster.metrics import RunMetrics, encode_marker, extract_markers, last_marker, spent
 from specster.run import Env, env_from, main
 from specster.thread import build_thread
+from specster.usecases.context import RunContext
 from tests.fakes import FakeTracker, ScriptedModel
 
 T0 = datetime(2026, 1, 1, 10, tzinfo=UTC)
@@ -186,11 +191,14 @@ def test_metrics_record_files_read_and_repo_map(tmp_path: Path) -> None:
     assert m.files_read == ["app.py"] and m.turns == 2 and m.input_tokens == 200
 
 
-def test_other_label_does_nothing(tmp_path: Path) -> None:
+def test_other_label_does_nothing(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     tr, model = tracker(), ScriptedModel([])
     assert run(env(tmp_path, label="bug"), tr, model) == 0
     assert tr.posted == [] and model.sessions_started == 0
     assert outcome(tmp_path) == "outcome=skipped\n"
+    assert capsys.readouterr().err == (
+        "specster: skipped: label 'bug' is not 'ai-spec' or 'ai-build'\n"
+    )
 
 
 def test_model_sees_only_trusted_snapshot_and_hidden_content_is_reported(tmp_path: Path) -> None:
@@ -282,15 +290,84 @@ def test_invalid_config_posts_error(tmp_path: Path) -> None:
     tr, model = tracker(), ScriptedModel([])
     assert run(env(tmp_path, config="trust:\n  comments: everyone\n"), tr, model) == 1
     assert "trust.comments" in tr.posted[0] and model.sessions_started == 0
+    assert "Fix .github/specster/config.yml and add the label again." in tr.posted[0]
     assert tr.issue.labels == ()
 
 
-def test_invalid_config_on_an_unrelated_event_posts_nothing(tmp_path: Path) -> None:
+def test_invalid_config_on_an_unrelated_event_posts_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     tr, model = tracker(), ScriptedModel([])
     e = env(tmp_path, label="bug", config="trust:\n  comments: everyone\n")
     assert run(e, tr, model) == 1
     assert tr.posted == [] and tr.issue.labels == ("ai-spec",)
     assert outcome(tmp_path) == "outcome=error\n"
+    err = capsys.readouterr().err
+    assert err.startswith("specster: ") and "trust.comments" in err
+    assert err.endswith(
+        " (not reported on the issue: label 'bug' is not 'ai-spec' or 'ai-build')\n"
+    )
+
+
+def test_invalid_config_on_a_closed_pull_request_posts_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tr, model = tracker(), ScriptedModel([])
+    e = env(tmp_path, config="trust:\n  comments: everyone\n", event_name="pull_request")
+    e.event_path.write_text(
+        json.dumps(
+            {
+                "action": "closed",
+                "pull_request": {
+                    "number": 7,
+                    "head": {"ref": "f", "repo": {"full_name": "o/r"}},
+                    "base": {"ref": "main", "repo": {"full_name": "o/r"}},
+                },
+                "sender": {"login": "ana", "type": "User"},
+            }
+        )
+    )
+    assert run(e, tr, model) == 1
+    assert tr.posted == [] and outcome(tmp_path) == "outcome=error\n"
+    assert capsys.readouterr().err.endswith(" (not reported: the pull request is closed)\n")
+
+
+def test_a_broken_config_on_a_dispatched_build_is_reported_and_recorded_as_a_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spans: Callable[[], list[ReadableSpan]],
+) -> None:
+    calls: list[tuple[str, str, object]] = []
+    monkeypatch.setattr(run_module, "record_run", lambda *args: calls.append(args))
+    tr = tracker()
+    base = env(
+        tmp_path,
+        event_name="workflow_dispatch",
+        dispatch_issue="7",
+        config="trust:\n  comments: everyone\n",
+    )
+    e = dataclasses.replace(base, dispatch_phase="build")
+    assert run(e, tr, ScriptedModel([])) == 1
+    [root] = spans()
+    assert (root.attributes or {})["specster.phase"] == "build"
+    assert (root.attributes or {})["specster.issue"] == 7
+    assert [(repo, phase) for repo, phase, _ in calls] == [("o/r", "build")]
+
+
+class CrashingTracker(FakeTracker):
+    def get_issue(self, number: int) -> Issue:
+        raise LookupError("boom")
+
+
+def test_an_unexpected_crash_is_reported_with_its_type_a_hint_and_an_unknown_cost(
+    tmp_path: Path,
+) -> None:
+    tr = CrashingTracker(issue=tracker().issue, label_events={"ai-spec": T0})
+    assert run(env(tmp_path), tr, ScriptedModel([])) == 1
+    assert "LookupError: boom" in tr.posted[0]
+    assert "See the workflow log for details, then add the label again." in tr.posted[0]
+    marker = last_marker(tr.posted[0])
+    assert marker is not None and marker.outcome == "error" and marker.cost_usd is None
 
 
 def test_body_edited_after_label_is_refused(tmp_path: Path) -> None:
@@ -307,12 +384,15 @@ def test_bot_sender_is_ignored(tmp_path: Path) -> None:
     assert tr.posted == [] and outcome(tmp_path) == "outcome=skipped\n"
 
 
-def test_unreadable_event_exits_without_posting(tmp_path: Path) -> None:
+def test_unreadable_event_exits_without_posting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     e = env(tmp_path)
     e.event_path.write_text("{not json")
     tr = tracker()
     assert run(e, tr, ScriptedModel([])) == 1
-    assert tr.posted == []
+    assert tr.posted == [] and outcome(tmp_path) == "outcome=error\n"
+    assert capsys.readouterr().err.startswith("specster: cannot read the event: JSONDecodeError: ")
 
 
 def test_empty_checkout_is_warned_about(tmp_path: Path) -> None:
@@ -349,6 +429,183 @@ def test_env_from_reads_action_inputs_and_maps_secrets() -> None:
     assert e.config_path == ".github/specster/config.yml"
     assert e.secrets["ANTHROPIC_API_KEY"] == "sk" and e.output_path == Path("/out")
     assert e.api_url == "https://api.github.com"
+
+
+def test_env_from_with_nothing_set_uses_every_default() -> None:
+    assert env_from({}) == Env(
+        workspace=Path(),
+        event_name="",
+        event_path=Path("event.json"),
+        repo="",
+        run_id="local",
+        token="",
+        config_path=".github/specster/config.yml",
+        dispatch_issue=None,
+        api_url="https://api.github.com",
+        graphql_url="https://api.github.com/graphql",
+        skills_token=None,
+        secrets={},
+        output_path=None,
+        process_env={},
+        server_url="https://github.com",
+        ref="",
+        dispatch_phase=None,
+        sha="",
+        run_attempt="1",
+    )
+
+
+def test_env_from_reads_every_variable_it_knows() -> None:
+    environ = {
+        "GITHUB_WORKSPACE": "/w",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_EVENT_PATH": "/e.json",
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_RUN_ID": "5",
+        "GITHUB_RUN_ATTEMPT": "3",
+        "GITHUB_OUTPUT": "/out",
+        "GITHUB_TOKEN": "env-token",
+        "GITHUB_API_URL": "https://ghe/api",
+        "GITHUB_GRAPHQL_URL": "https://ghe/graphql",
+        "GITHUB_SERVER_URL": "https://ghe",
+        "GITHUB_REF": "refs/pull/5/merge",
+        "GITHUB_SHA": "abc123",
+        "INPUT_CONFIG_PATH": "cfg.yml",
+        "INPUT_ISSUE_NUMBER": "9",
+        "INPUT_PHASE": "build",
+        "INPUT_SKILLS_AUTH_TOKEN": "st",
+    }
+    assert env_from(environ) == Env(
+        workspace=Path("/w"),
+        event_name="pull_request",
+        event_path=Path("/e.json"),
+        repo="o/r",
+        run_id="5",
+        token="env-token",
+        config_path="cfg.yml",
+        dispatch_issue="9",
+        api_url="https://ghe/api",
+        graphql_url="https://ghe/graphql",
+        skills_token="st",
+        secrets=environ,
+        output_path=Path("/out"),
+        process_env={},
+        server_url="https://ghe",
+        ref="refs/pull/5/merge",
+        dispatch_phase="build",
+        sha="abc123",
+        run_attempt="3",
+    )
+
+
+def test_env_from_treats_empty_inputs_as_unset() -> None:
+    e = env_from(
+        {
+            "INPUT_GITHUB_TOKEN": "",
+            "GITHUB_TOKEN": "env-token",
+            "INPUT_CONFIG_PATH": "",
+            "INPUT_ISSUE_NUMBER": "",
+            "INPUT_PHASE": "",
+            "INPUT_SKILLS_AUTH_TOKEN": "",
+            "GITHUB_SERVER_URL": "",
+            "GITHUB_OUTPUT": "",
+        }
+    )
+    assert (e.token, e.config_path) == ("env-token", ".github/specster/config.yml")
+    assert (e.dispatch_issue, e.dispatch_phase, e.skills_token) == (None, None, None)
+    assert e.server_url == "https://github.com" and e.output_path is None
+
+
+def test_record_reports_the_phase_the_metrics_name_else_the_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, str, object]] = []
+    monkeypatch.setattr(run_module, "record_run", lambda *args: calls.append(args))
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    run_module._record(ctx)
+    metrics = RunMetrics(run_id="x", phase="build", outcome="error", provider="a", model="m")
+    ctx.final = ("error", metrics)
+    run_module._record(ctx)
+    assert calls == [("o/r", "spec", None), ("o/r", "build", ("error", metrics))]
+
+
+def test_a_tracer_that_cannot_start_a_span_leaves_one_traceback_not_more(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_tracer(_name: str) -> None:
+        raise RuntimeError("no tracer")
+
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", no_tracer)
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    with run_module._RootSpan(ctx) as root:
+        root.error(ValueError("x"))
+    err = capsys.readouterr().err
+    assert err.count("Traceback") == 1 and "RuntimeError: no tracer" in err
+
+
+def test_a_span_that_never_started_has_no_context_to_detach(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def no_tracer(_name: str) -> None:
+        raise RuntimeError("no tracer")
+
+    detached: list[object] = []
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", no_tracer)
+    monkeypatch.setattr("opentelemetry.context.detach", detached.append)
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    with run_module._RootSpan(ctx):
+        pass
+    assert detached == []
+
+
+def test_the_root_span_names_the_repo_phase_and_issue(
+    tmp_path: Path, spans: Callable[[], list[ReadableSpan]]
+) -> None:
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    with run_module._RootSpan(ctx):
+        pass
+    [root] = spans()
+    assert root.name == "specster.run"
+    assert dict(root.attributes or {}) == {
+        "specster.repo": "o/r",
+        "specster.phase": "spec",
+        "specster.issue": 7,
+    }
+
+
+def test_an_exception_leaving_the_root_span_marks_it_with_its_class(
+    tmp_path: Path, spans: Callable[[], list[ReadableSpan]]
+) -> None:
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    with pytest.raises(KeyError), run_module._RootSpan(ctx):
+        raise KeyError("x")
+    [root] = spans()
+    assert root.status.status_code == StatusCode.ERROR
+    assert (root.attributes or {})["error.type"] == "KeyError"
+
+
+def test_a_run_without_a_final_outcome_leaves_no_traceback_when_the_span_is_open(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    with run_module._RootSpan(ctx):
+        pass
+    assert capsys.readouterr().err == ""
+
+
+def test_a_final_outcome_without_a_span_leaves_no_traceback_of_its_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def no_tracer(_name: str) -> None:
+        raise RuntimeError("no tracer")
+
+    monkeypatch.setattr("opentelemetry.trace.get_tracer", no_tracer)
+    ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
+    metrics = RunMetrics(run_id="x", phase="spec", outcome="error", provider="a", model="m")
+    ctx.final = ("error", metrics)
+    with run_module._RootSpan(ctx):
+        pass
+    assert capsys.readouterr().err.count("Traceback") == 1
 
 
 def test_self_check_finds_main() -> None:
