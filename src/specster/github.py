@@ -142,8 +142,15 @@ _PUSH_BLOCKING_RULES = frozenset({"pull_request", "update"})
 _MAX_RULE_PAGES = 10
 
 
+_NOTHING_SAFE = ""
+
+
+def _segment(value: str) -> str:
+    return quote(value, safe=_NOTHING_SAFE)
+
+
 def _ts(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value)
 
 
 class GitHubRest:
@@ -212,8 +219,39 @@ class GitHubRest:
         ]
         return max(times, default=None)
 
-    def body_edited_at(self, number: int) -> datetime | None:
+    def _owner_and_name(self) -> tuple[str, str]:
         owner, name = self._repo.split("/", 1)
+        return owner, name
+
+    def _graphql_pages(
+        self, query: str, number: int, field: str, what: str, unit: str
+    ) -> Iterator[Mapping[str, Any]]:
+        owner, name = self._owner_and_name()
+        cursor: str | None = None
+        for _ in range(MAX_THREAD_PAGES):
+            resp = self._http.post(
+                self._graphql_url,
+                json={
+                    "query": query,
+                    "variables": {"o": owner, "r": name, "n": number, "c": cursor},
+                },
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if payload.get("errors"):
+                raise GitHubError(f"{what}: {payload['errors'][0].get('message', '')}")
+            pull = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
+            if pull is None:
+                raise GitHubError(f"{what}: no pull request #{number}", 404)
+            page = pull[field]
+            yield page
+            if not page["pageInfo"]["hasNextPage"]:
+                return
+            cursor = page["pageInfo"]["endCursor"]
+        raise GitHubError(f"{what}: more than {MAX_THREAD_PAGES * THREADS_PER_PAGE} {unit}")
+
+    def body_edited_at(self, number: int) -> datetime | None:
+        owner, name = self._owner_and_name()
         query = (
             "query($o:String!,$r:String!,$n:Int!)"
             "{repository(owner:$o,name:$r){issue(number:$n){lastEditedAt}}}"
@@ -228,7 +266,7 @@ class GitHubRest:
 
     def ensure_labels(self, labels: Mapping[str, str]) -> None:
         for name, color in labels.items():
-            resp = self._http.get(f"/repos/{self._repo}/labels/{quote(name, safe='')}")
+            resp = self._http.get(f"/repos/{self._repo}/labels/{_segment(name)}")
             if resp.status_code == 404:
                 self._http.post(
                     f"/repos/{self._repo}/labels", json={"name": name, "color": color}
@@ -242,9 +280,7 @@ class GitHubRest:
         ).raise_for_status()
 
     def remove_label(self, number: int, label: str) -> None:
-        resp = self._http.delete(
-            f"/repos/{self._repo}/issues/{number}/labels/{quote(label, safe='')}"
-        )
+        resp = self._http.delete(f"/repos/{self._repo}/issues/{number}/labels/{_segment(label)}")
         if resp.status_code != 404:
             resp.raise_for_status()
 
@@ -270,7 +306,7 @@ class GitHubRest:
 
     def user_id(self, login: str) -> int | None:
         try:
-            resp = self._http.get(f"/users/{quote(login, safe='')}")
+            resp = self._http.get(f"/users/{_segment(login)}")
             resp.raise_for_status()
             return int(resp.json()["id"])
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
@@ -282,7 +318,7 @@ class GitHubRest:
         return str(resp.json()["default_branch"])
 
     def branch_exists(self, branch: str) -> bool:
-        resp = self._http.get(f"/repos/{self._repo}/git/ref/heads/{quote(branch, safe='/')}")
+        resp = self._http.get(f"/repos/{self._repo}/git/ref/heads/{quote(branch)}")
         if resp.status_code == 200:
             return True
         if resp.status_code == 404:
@@ -291,7 +327,7 @@ class GitHubRest:
         raise GitHubError(f"check branch {branch}: HTTP {resp.status_code}")
 
     def branch_protected(self, branch: str) -> bool:
-        resp = self._http.get(f"/repos/{self._repo}/branches/{quote(branch, safe='/')}")
+        resp = self._http.get(f"/repos/{self._repo}/branches/{quote(branch)}")
         if resp.status_code == 404:
             return False
         resp.raise_for_status()
@@ -301,7 +337,7 @@ class GitHubRest:
         return protected
 
     def branch_ruleset_blocks_pushes(self, branch: str) -> bool:
-        path = f"/repos/{self._repo}/rules/branches/{quote(branch, safe='/')}"
+        path = f"/repos/{self._repo}/rules/branches/{quote(branch)}"
         url = f"{path}?per_page=100"
         for _ in range(_MAX_RULE_PAGES):
             resp = self._http.get(url)
@@ -395,7 +431,6 @@ class GitHubRest:
         return PullFiles(tuple(files), truncated=False)
 
     def review_threads(self, number: int) -> list[ReviewThread]:
-        owner, name = self._repo.split("/", 1)
         query = (
             "query($o:String!,$r:String!,$n:Int!,$c:String)"
             "{repository(owner:$o,name:$r){pullRequest(number:$n){"
@@ -406,23 +441,9 @@ class GitHubRest:
             "line originalLine diffHunk createdAt lastEditedAt}}}}}}}"
         )
         threads: list[ReviewThread] = []
-        cursor: str | None = None
-        for _ in range(MAX_THREAD_PAGES):
-            resp = self._http.post(
-                self._graphql_url,
-                json={
-                    "query": query,
-                    "variables": {"o": owner, "r": name, "n": number, "c": cursor},
-                },
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            if payload.get("errors"):
-                raise GitHubError(f"review threads: {payload['errors'][0].get('message', '')}")
-            pull = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
-            if pull is None:
-                raise GitHubError(f"review threads: no pull request #{number}", 404)
-            page = pull["reviewThreads"]
+        for page in self._graphql_pages(
+            query, number, "reviewThreads", "review threads", "threads"
+        ):
             for t in page["nodes"]:
                 if t["comments"]["totalCount"] > COMMENTS_PER_THREAD:
                     raise GitHubError(
@@ -434,16 +455,10 @@ class GitHubRest:
                         comments=tuple(_review_comment(c) for c in t["comments"]["nodes"]),
                     )
                 )
-            if not page["pageInfo"]["hasNextPage"]:
-                return threads
-            cursor = page["pageInfo"]["endCursor"]
-        raise GitHubError(
-            f"review threads: more than {MAX_THREAD_PAGES * THREADS_PER_PAGE} threads"
-        )
+        return threads
 
     def reviews(self, number: int) -> list[Review]:
         # GraphQL, since only it says when a review's text was last edited.
-        owner, name = self._repo.split("/", 1)
         query = (
             "query($o:String!,$r:String!,$n:Int!,$c:String)"
             "{repository(owner:$o,name:$r){pullRequest(number:$n){"
@@ -452,23 +467,7 @@ class GitHubRest:
             "authorAssociation state body submittedAt lastEditedAt}}}}}"
         )
         reviews: list[Review] = []
-        cursor: str | None = None
-        for _ in range(MAX_THREAD_PAGES):
-            resp = self._http.post(
-                self._graphql_url,
-                json={
-                    "query": query,
-                    "variables": {"o": owner, "r": name, "n": number, "c": cursor},
-                },
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            if payload.get("errors"):
-                raise GitHubError(f"reviews: {payload['errors'][0].get('message', '')}")
-            pull = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
-            if pull is None:
-                raise GitHubError(f"reviews: no pull request #{number}", 404)
-            page = pull["reviews"]
+        for page in self._graphql_pages(query, number, "reviews", "reviews", "reviews"):
             reviews += [
                 Review(
                     id=r["databaseId"],
@@ -481,10 +480,7 @@ class GitHubRest:
                 )
                 for r in page["nodes"]
             ]
-            if not page["pageInfo"]["hasNextPage"]:
-                return reviews
-            cursor = page["pageInfo"]["endCursor"]
-        raise GitHubError(f"reviews: more than {MAX_THREAD_PAGES * THREADS_PER_PAGE} reviews")
+        return reviews
 
     def reply_to_review_comment(self, number: int, comment_id: int, body: str) -> None:
         try:
