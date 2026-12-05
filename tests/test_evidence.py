@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import socket
@@ -8,17 +9,22 @@ import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import httpx
 import pytest
 
+from specster import evidence as evidence_module
 from specster.config import PreviewConfig
 from specster.evidence import (
     BODY_MAX_BYTES,
+    COUNT_MAX_BYTES,
     JSON_MAX_DEPTH,
     OUT_OF_TIME,
     PNG_MAGIC,
     PNG_MAX_BYTES,
+    STATUS_MAX_BYTES,
     VIEWPORTS,
     Capture,
     EvidenceItem,
@@ -26,6 +32,8 @@ from specster.evidence import (
     PageItem,
     Shot,
     Side,
+    _exited,
+    _read_regular,
     capture,
     collect,
     diff_text,
@@ -202,7 +210,12 @@ def test_a_failed_capture_puts_its_error_on_one_short_line_of_the_diff() -> None
     assert status.startswith("+status: none (ReadError: line line ") and len(status) < 230
 
 
-def test_deeply_nested_json_falls_back_to_the_text() -> None:
+def test_deeply_nested_json_falls_back_to_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Parsing it here, with the runner's unlimited stack, would take the whole runner down.
+    def refuse(*_: object, **__: object) -> None:
+        raise AssertionError("deeply nested JSON reached the parser")
+
+    monkeypatch.setattr(json, "loads", refuse)
     raw = b"[" * 100_000 + b"]" * 100_000
     text, cut = normalize("application/json", raw)
     assert cut and text.startswith("[[[") and f"of {len(raw):,} bytes]" in text
@@ -210,11 +223,13 @@ def test_deeply_nested_json_falls_back_to_the_text() -> None:
 
 def test_deep_json_never_reaches_the_parser_even_with_an_unlimited_stack() -> None:
     # With no stack limit, as on GitHub's runners, Python 3.14 recurses through any depth and
-    # takes gigabytes before the kernel kills the whole run.
+    # takes gigabytes before the kernel kills the whole run; the address-space cap keeps a
+    # regression to a failed test.
     code = (
         "import resource\n"
         "inf = resource.RLIM_INFINITY\n"
         "resource.setrlimit(resource.RLIMIT_STACK, (inf, inf))\n"
+        "resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))\n"
         "from specster.evidence import normalize\n"
         "normalize('application/json', b'[' * 100_000 + b']' * 100_000)\n"
     )
@@ -484,13 +499,14 @@ def test_read_shots_ignores_a_status_that_is_not_one(tmp_path: Path, raw: bytes)
 
 
 def test_read_shots_reads_a_status_only_from_a_small_regular_file(tmp_path: Path) -> None:
-    secret = tmp_path / "secret"
-    secret.write_text("404")
+    linked, shared = tmp_path / "linked", tmp_path / "shared"
+    linked.write_text("404")
+    shared.write_text("404")
     out = tmp_path / "out"
     out.mkdir()
-    (out / "home.desktop.status").symlink_to(secret)
+    (out / "home.desktop.status").symlink_to(linked)
     os.mkfifo(out / "home.mobile.status")
-    (out / "about.desktop.status").hardlink_to(secret)
+    (out / "about.desktop.status").hardlink_to(shared)
     (out / "about.mobile.status").write_bytes(b"404" + b" " * 64)
     got = read_shots(out, PAGES, "base")
     assert all(s.http_status is None and not s.no_response for v in got.values() for s in v)
@@ -622,3 +638,421 @@ def test_files_add_each_png_and_each_browser_log() -> None:
         "browser-base.log": b"b\n",
         "browser-head.log": b"h\n",
     }
+
+
+def nest(opener: bytes, closer: bytes, depth: int, core: bytes = b"1") -> bytes:
+    return opener * depth + core + closer * depth
+
+
+def keyed(depth: int) -> bytes:
+    return b'{"a":' * depth + b"1" + b"}" * depth
+
+
+EXTRA = JSON_MAX_DEPTH + 5
+DEEP_OR_NOT = [
+    pytest.param(b'["a",' + nest(b"[", b"]", EXTRA) + b"]", True, id="after-a-string"),
+    pytest.param(b'["\\"",' + nest(b"[", b"]", EXTRA) + b"]", True, id="after-an-escaped-quote"),
+    pytest.param(keyed(EXTRA), True, id="objects"),
+    pytest.param(b"[[[]," + nest(b"[", b"]", JSON_MAX_DEPTH - 1) + b"]]", True, id="after-a-close"),
+    pytest.param(b"[" + b"[]," * 10 + nest(b"[", b"]", EXTRA) + b"]", True, id="after-many-closes"),
+    pytest.param(b"[" + b",".join([b"[]"] * 300) + b"]", False, id="sibling-lists"),
+    pytest.param(b"[" + b",".join([b"{}"] * 300) + b"]", False, id="sibling-objects"),
+    pytest.param(b"[" + b",".join([b"1"] * 300) + b"]", False, id="a-long-flat-list"),
+]
+
+
+@pytest.mark.parametrize(("raw", "deep"), DEEP_OR_NOT)
+def test_only_real_nesting_counts_as_depth(raw: bytes, deep: bool) -> None:
+    text = normalize("application/json", raw)[0]
+    assert (text == raw.decode()) is deep
+    if not deep:
+        assert json.loads(text) == json.loads(raw) and text.startswith("[\n  ")
+
+
+def test_json_keeps_its_characters_unescaped() -> None:
+    assert normalize("application/json", '{"é": "ñ"}'.encode())[0] == '{\n  "é": "ñ"\n}\n'
+
+
+def test_a_body_of_exactly_the_limit_is_not_cut() -> None:
+    assert normalize("text/plain", b"x" * BODY_MAX_BYTES) == ("x" * BODY_MAX_BYTES, False)
+
+
+def test_a_cut_through_a_character_drops_only_that_character() -> None:
+    raw = b"x" * (BODY_MAX_BYTES - 1) + "é".encode() + b"tail"
+    text, cut = normalize("text/plain", raw)
+    assert (
+        cut
+        and text
+        == "x" * (BODY_MAX_BYTES - 1) + f"\n[cut to the first 64 KB of {len(raw):,} bytes]\n"
+    )
+
+
+@pytest.mark.parametrize("raw", [b"abc\xc3", b"\xff" + b"x" * BODY_MAX_BYTES])
+def test_bytes_that_are_not_text_stay_binary_even_when_cut(raw: bytes) -> None:
+    text, cut = normalize("text/plain", raw)
+    assert text == f"<{len(raw):,} bytes, binary>" and cut is (len(raw) > BODY_MAX_BYTES)
+
+
+def answering(*chunks: bytes, kind: str | None = "application/json") -> httpx.Client:
+    headers = {} if kind is None else {"content-type": kind}
+    return httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, headers=headers, content=iter(chunks))
+        )
+    )
+
+
+GET = EvidenceRequest(name="a", method="GET", path="/a", why="w")
+ORIGIN = "http://127.0.0.1:9"
+
+
+def ticking(*readings: float) -> SimpleNamespace:
+    clock = iter(readings)
+    return SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _seconds: None)
+
+
+def json_of(size: int) -> bytes:
+    body = b'{"a":"' + b"x" * (size - 8) + b'"}'
+    assert len(body) == size
+    return body
+
+
+def test_capture_keeps_a_response_that_has_no_content_type() -> None:
+    with answering(b"hi", kind=None) as client:
+        assert capture(client, ORIGIN, GET) == Capture(200, "", "hi", False)
+
+
+def test_capture_joins_the_chunks_of_a_body() -> None:
+    with answering(b'{"a":', b" 1}") as client:
+        got = capture(client, ORIGIN, GET)
+    assert got == Capture(200, "application/json", '{\n  "a": 1\n}\n', False)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        pytest.param((json_of(40_000), json_of(40_000)), id="two-chunks-past-the-limit"),
+        pytest.param((json_of(BODY_MAX_BYTES + 2),), id="one-chunk-one-byte-past-the-read"),
+    ],
+)
+def test_a_json_body_past_the_limit_is_never_indented(chunks: tuple[bytes, ...]) -> None:
+    total = sum(len(c) for c in chunks)
+    with answering(*chunks) as client:
+        got = capture(client, ORIGIN, GET)
+    assert got.truncated and got.text.startswith('{"a":"xxx')
+    assert got.text.endswith(f"\n[cut to the first 64 KB of {total:,} bytes]\n")
+
+
+def test_capture_stops_counting_at_the_count_limit() -> None:
+    with answering(b"x" * COUNT_MAX_BYTES, kind="text/plain") as client:
+        got = capture(client, ORIGIN, GET)
+    assert got.truncated and not got.late
+    assert got.text.endswith(f"\n[cut to the first 64 KB of more than {COUNT_MAX_BYTES:,} bytes]\n")
+
+
+def test_capture_keeps_no_more_than_one_byte_past_the_body_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept: list[int] = []
+
+    def measure(_kind: str, raw: bytes, *_: object) -> tuple[str, bool]:
+        kept.append(len(raw))
+        return "", True
+
+    monkeypatch.setattr(evidence_module, "normalize", measure)
+    with answering(b"x" * BODY_MAX_BYTES, b"y" * 100, b"z" * 100, kind="text/plain") as client:
+        capture(client, ORIGIN, GET)
+    assert kept == [BODY_MAX_BYTES + 1]
+
+
+def test_a_clock_that_reaches_the_deadline_stops_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(evidence_module, "time", ticking(100.0, 105.0, 106.0))
+    with answering(b"abc", b"def") as client:
+        got = capture(client, ORIGIN, GET, deadline_s=5)
+    assert got.late and got.text == "abc\n[cut after 3 bytes: the response did not end in time]\n"
+
+
+def test_a_body_that_fills_the_limit_before_the_deadline_is_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(evidence_module, "time", ticking(0.0, 99.0))
+    with answering(b"x" * BODY_MAX_BYTES, kind="text/plain") as client:
+        got = capture(client, ORIGIN, GET, deadline_s=5)
+    assert got.late and got.truncated
+
+
+def timeouts_seen() -> tuple[list[dict[str, float | None]], httpx.Client]:
+    seen: list[dict[str, float | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, text="ok")
+
+    return seen, httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def every(seconds: float) -> dict[str, float | None]:
+    return dict.fromkeys(("connect", "read", "write", "pool"), seconds)
+
+
+def test_capture_waits_at_most_the_deadline_it_is_given() -> None:
+    seen, client = timeouts_seen()
+    with client:
+        capture(client, ORIGIN, GET)
+        capture(client, ORIGIN, GET, deadline_s=7)
+    assert seen == [every(30.0), every(7.0)]
+
+
+@pytest.mark.parametrize("follows", [False, True])
+def test_capture_shows_a_redirect_instead_of_following_it(follows: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/a":
+            return httpx.Response(302, headers={"location": "/b"})
+        return httpx.Response(200, text="elsewhere")
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=follows) as client:
+        got = capture(client, ORIGIN, GET)
+    assert got.status == 302 and got.text == ""
+
+
+def test_capture_of_a_failed_request_keeps_only_the_error() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("boom", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(refuse)) as client:
+        assert capture(client, ORIGIN, GET) == Capture(None, "", "", False, "ConnectError: boom")
+
+
+def test_wait_ready_polls_each_second_try_and_a_500_is_not_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers = iter([500, 499])
+    seen: list[dict[str, float | None]] = []
+    pauses: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(next(answers))
+
+    monkeypatch.setattr(
+        evidence_module, "time", SimpleNamespace(monotonic=time.monotonic, sleep=pauses.append)
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert wait_ready(client, f"{ORIGIN}/", 10, alive=lambda: True) is None
+    assert seen == [every(2.0), every(2.0)] and pauses == [0.25]
+
+
+def test_wait_ready_gives_up_when_the_clock_reaches_the_timeout() -> None:
+    clock = iter([0.0, 10.0])
+
+    def never() -> bool:
+        raise AssertionError("no try fits in the time")
+
+    with httpx.Client() as client:
+        why = wait_ready(client, f"{ORIGIN}/", 10, alive=never, clock=lambda: next(clock))
+    assert why == "not ready after 10 s"
+
+
+def test_a_diff_is_exact_down_to_its_newlines() -> None:
+    base = Capture(200, "text/plain", "a", False)
+    head = Capture(200, "text/plain", "a\n", False)
+    assert diff_text("n", base, head) == (
+        "--- n (base)\n+++ n (head)\n@@ -1,2 +1,2 @@\n status: 200\n-a\n+a\n"
+    )
+
+
+class Listening:
+    """A server that is up until `alive` says otherwise, with a fixed log."""
+
+    def __init__(self, alive: bool = True) -> None:
+        self.up = alive
+
+    def alive(self) -> bool:
+        return self.up
+
+    def stop(self) -> SimpleNamespace:
+        return SimpleNamespace(output="log\n")
+
+
+def fake_server(alive: bool = True) -> Server:
+    return cast(Server, Listening(alive))
+
+
+def answering_text(seen: list[str]) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, text=f"{request.url.path} answered")
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+PREVIEW = PreviewConfig(serve_command=["x"], ready_url="http://127.0.0.1:8000/")
+
+
+def test_collect_with_a_sliver_of_time_left_still_runs_everything() -> None:
+    timeouts, client = timeouts_seen()
+    shot: list[Side] = []
+
+    def shoot(side: Side) -> tuple[dict[str, tuple[Shot, ...]], str]:
+        shot.append(side)
+        return {}, ""
+
+    with client:
+        run = collect(
+            lambda _side: (fake_server(), None),
+            PREVIEW,
+            TWO,
+            client,
+            lambda: 0.5,
+            pages=PAGES[:1],
+            shoot=shoot,
+        )
+    assert not run.problems and shot == ["base", "head"]
+    assert [i.base.status for i in run.items if i.base] == [200, 200]
+    assert timeouts == [every(2.0), every(0.5), every(0.5)] * 2
+
+
+def test_collect_with_no_time_left_when_the_server_is_up_runs_no_request() -> None:
+    with answering() as client:
+        run = collect(lambda _side: (fake_server(), None), PREVIEW, TWO, client, Countdown(1))
+    assert [(p.side, p.reason, p.log_tail) for p in run.problems] == [
+        ("base", OUT_OF_TIME, "log\n"),
+        ("head", OUT_OF_TIME, ""),
+    ]
+    assert run.logs == {"base": "log\n"}
+
+
+@pytest.mark.parametrize(
+    ("ready_timeout_s", "reason"),
+    [
+        (10, f"the server exited before it was ready: {OUT_OF_TIME}"),
+        (5, "the server exited before it was ready"),
+        (1, "the server exited before it was ready"),
+    ],
+)
+def test_a_server_that_never_got_ready_blames_the_time_only_when_the_wait_was_cut(
+    ready_timeout_s: int, reason: str
+) -> None:
+    preview = PreviewConfig(
+        serve_command=["x"], ready_url="http://127.0.0.1:8000/", ready_timeout_s=ready_timeout_s
+    )
+    with answering() as client:
+        run = collect(lambda _side: (fake_server(False), None), preview, (), client, lambda: 5.0)
+    assert [p.reason for p in run.problems] == [reason, reason]
+
+
+def test_a_side_that_never_started_has_no_log_tail() -> None:
+    with answering() as client:
+        run = collect(lambda _side: (None, "no"), PREVIEW, TWO, client)
+    assert [(p.reason, p.log_tail) for p in run.problems] == [("no", ""), ("no", "")]
+
+
+def test_collect_diffs_each_request_under_its_name_from_base_to_head() -> None:
+    now: list[Side] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"{now[0]}:{request.url.path}")
+
+    def start_side(side: Side) -> tuple[Server | None, str | None]:
+        now[:] = [side]
+        return fake_server(), None
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        run = collect(start_side, PREVIEW, TWO[:1], client)
+    assert run.items[0].diff == (
+        "--- root (base)\n+++ root (head)\n@@ -1,2 +1,2 @@\n status: 200\n-base:/\n+head:/\n"
+    )
+
+
+def test_a_server_that_outlives_the_grace_period_has_not_exited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    fake = ticking(0.0, 0.1, 0.5, 0.6)
+    fake.sleep = pauses.append
+    monkeypatch.setattr(evidence_module, "time", fake)
+    assert _exited(fake_server()) is False
+    assert pauses == [0.05]
+
+
+def test_a_server_that_dies_within_the_grace_period_has_exited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pauses: list[float] = []
+    server = Listening()
+    fake = ticking(0.0, 0.1)
+
+    def sleep(seconds: float) -> None:
+        pauses.append(seconds)
+        server.up = False
+
+    fake.sleep = sleep
+    monkeypatch.setattr(evidence_module, "time", fake)
+    assert _exited(cast(Server, server)) is True
+    assert pauses == [0.05]
+
+
+def test_read_regular_reads_no_more_than_the_limit(tmp_path: Path) -> None:
+    (tmp_path / "f").write_bytes(b"0123456789")
+    assert _read_regular(os.open(tmp_path / "f", os.O_RDONLY), 4) == b"0123"
+
+
+def test_read_shots_reads_one_byte_past_each_limit_to_know_it_was_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "home.desktop.png").write_bytes(png("d"))
+    (tmp_path / "home.desktop.status").write_text("200")
+    limits: list[int] = []
+
+    def spy(fd: int, limit: int) -> bytes | None:
+        limits.append(limit)
+        return _read_regular(fd, limit)
+
+    monkeypatch.setattr(evidence_module, "_read_regular", spy)
+    read_shots(tmp_path, PAGES[:1], "base")
+    assert limits[:1] == [PNG_MAX_BYTES + 1] and PNG_MAX_BYTES + 1 in limits
+    assert STATUS_MAX_BYTES + 1 in limits
+
+
+@pytest.mark.parametrize("raw", [b"100", b"599", b"404"])
+def test_read_shots_takes_the_edges_of_the_status_range(tmp_path: Path, raw: bytes) -> None:
+    (tmp_path / "home.desktop.png").write_bytes(png("d"))
+    (tmp_path / "home.desktop.status").write_bytes(raw)
+    desktop, _ = read_shots(tmp_path, PAGES[:1], "base")["home"]
+    assert desktop == Shot("desktop", png("d"), http_status=int(raw))
+
+
+def test_read_shots_names_what_it_could_not_open_for_every_shot(tmp_path: Path) -> None:
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path)
+    folder = f"unreadable: {os.strerror(errno.ENOTDIR)}"
+    got = read_shots(linked, PAGES[:1], "base")
+    assert got == {"home": tuple(Shot(v, None, folder) for v in VIEWPORTS)}
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "home.desktop.png").symlink_to(tmp_path)
+    link = f"unreadable: {os.strerror(errno.ELOOP)}"
+    assert read_shots(out, PAGES[:1], "base")["home"][0] == Shot("desktop", None, link)
+
+
+def test_read_shots_of_a_missing_folder_is_exactly_a_note_per_shot(tmp_path: Path) -> None:
+    note = "not captured: see browser-base.log"
+    got = read_shots(tmp_path / "none", PAGES, "base")
+    assert got == {p.name: tuple(Shot(v, None, note) for v in VIEWPORTS) for p in PAGES}
+
+
+def test_read_shots_never_waits_on_a_fifo_in_place_of_the_folder(tmp_path: Path) -> None:
+    fifo = tmp_path / "out"
+    os.mkfifo(fifo)
+    got: list[object] = []
+    reader = threading.Thread(
+        target=lambda: got.append(read_shots(fifo, PAGES[:1], "base")), daemon=True
+    )
+    reader.start()
+    reader.join(2)
+    stuck = reader.is_alive()
+    if stuck:
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        reader.join(2)
+    assert not stuck
