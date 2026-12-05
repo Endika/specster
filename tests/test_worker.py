@@ -3,21 +3,26 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from pydantic import ValidationError
 
 from specster.config import PersonaConfig, SkillsConfig
-from specster.llm.base import ToolCall
+from specster.llm.base import ToolCall, ToolSpec
 from specster.prompts import task_block, worker_system_prompt
-from specster.sandbox import Sandbox, SandboxError, scratch_dir, slot_identity
-from specster.schemas import Finding, PlanTask
+from specster.sandbox import RunResult, Sandbox, SandboxError, scratch_dir, slot_identity
+from specster.schemas import Finding, PlanTask, TaskSubmission, json_schema
 from specster.skills import load_skills
 from specster.worker import (
     CHANGED_SINCE,
+    NO_TESTS,
     ONE_RUN,
     TaskTools,
     WorkerResult,
+    _tool_text,
+    _TurnModel,
+    _write_specs,
     fallback_subject,
     run_worker,
     valid_subject,
@@ -45,22 +50,25 @@ def worker(
     setup: list[str] | None = None,
     lock: bool = True,
     stopped: Callable[[], bool] | None = None,
+    task: PlanTask = TASK,
+    skills_load: Literal["always", "model_decides"] = "always",
 ) -> tuple[WorkerResult, ScriptedModel, TaskTools]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "app.py").write_text("VALUE = 1\n")
+    (tree / "AGENTS.md").write_text("Use uv.")
     home = tmp_path / "home"
     home.mkdir()
     sb = Sandbox(None, 60, 20_000, {})
     if lock:
         locked(tmp_path, sb)
-    ws = TaskWorkspace(tree, [], TASK.files)
-    tools = TaskTools(ws, sb, home, setup, test, TASK.id, stopped=stopped)
-    skills = load_skills(tree, SkillsConfig(), "build", lambda *_: b"", None)
+    ws = TaskWorkspace(tree, [], task.files)
+    tools = TaskTools(ws, sb, home, setup, test, task.id, stopped=stopped)
+    skills = load_skills(tree, SkillsConfig(load=skills_load), "build", lambda *_: b"", None)
     model = ScriptedModel(script)
     system = worker_system_prompt(PersonaConfig(), skills.on_demand, test is not None)
-    return run_worker(model, system, "ctx", "task", tools, TASK, skills, 6, False), model, tools
+    return run_worker(model, system, "ctx", "task", tools, task, skills, 6, False), model, tools
 
 
 def submit(subject: str = "feat(app): bump the value to 2") -> ToolCall:
@@ -324,3 +332,154 @@ def test_a_stopped_build_ends_the_worker_before_its_next_paid_turn(tmp_path: Pat
     out, model, _ = worker(tmp_path, script, stopped=lambda: next(answers, True))
     assert out.status == "failed" and "another worker hit a fatal error" in out.reason
     assert out.turns == 1 and len(model.received) == 1
+
+
+def test_the_tool_text_says_the_exit_code_a_timeout_and_a_cut() -> None:
+    plain = RunResult(("t",), 1, "boom\n", False, None, 0.1)
+    assert _tool_text(plain) == "exit 1\nboom\n"
+    cut = RunResult(("t",), None, "tail", True, "output cut to 5 KB", 0.1)
+    assert _tool_text(cut) == "exit None (timed out)\n[output cut to 5 KB]\ntail"
+
+
+def test_the_write_tools_are_described_to_the_model_exactly() -> None:
+    path = {"type": "string", "description": "Repo-relative path of a file of this task."}
+
+    def obj(props: dict[str, object]) -> dict[str, object]:
+        return {
+            "type": "object",
+            "properties": props,
+            "required": list(props),
+            "additionalProperties": False,
+        }
+
+    assert _write_specs() == [
+        ToolSpec(
+            "write_file",
+            "Write the whole content of a file of this task, creating it if needed.",
+            obj({"path": path, "content": {"type": "string"}}),
+        ),
+        ToolSpec(
+            "edit_file",
+            "Replace old with new in a file of this task; old must appear exactly once.",
+            obj({"path": path, "old": {"type": "string"}, "new": {"type": "string"}}),
+        ),
+        ToolSpec("run_tests", "Run the repository's test command in a sandbox.", obj({})),
+        ToolSpec(
+            "submit_task",
+            "Submit the finished task. Refused while the tests fail.",
+            json_schema(TaskSubmission),
+        ),
+    ]
+
+
+def test_a_turn_model_passes_on_the_provider_and_the_model(tmp_path: Path) -> None:
+    ws = TaskWorkspace(tmp_path, [], TASK.files)
+    tools = TaskTools(ws, Sandbox(None, 60, 20_000, {}), tmp_path, None, None, TASK.id)
+    counted = _TurnModel(ScriptedModel([]), tools)
+    assert (counted.provider, counted.model) == ("fake", "fake-1")
+
+
+def test_a_fresh_task_tools_has_no_stop_and_no_run_in_the_turn(tmp_path: Path) -> None:
+    ws = TaskWorkspace(tmp_path, [], TASK.files)
+    tools = TaskTools(ws, Sandbox(None, 60, 20_000, {}), tmp_path, None, None, TASK.id)
+    assert tools.stopped() is False
+    assert tools.run_tests() == NO_TESTS
+
+
+class HandOverFails:
+    def hand_over(self, root: Path) -> None:
+        raise OSError("not permitted")
+
+
+def test_a_hand_over_that_fails_is_a_sandbox_error_naming_the_tree(tmp_path: Path) -> None:
+    ws = TaskWorkspace(tmp_path, [], TASK.files)
+    tools = TaskTools(ws, HandOverFails(), tmp_path, None, ["t"], TASK.id)  # type: ignore[arg-type]
+    with pytest.raises(SandboxError) as err:
+        tools.run_tests()
+    assert str(err.value) == f"could not hand {tmp_path} over: not permitted"
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.handed: list[Path] = []
+        self.ran: list[tuple[Path, Path]] = []
+
+    def hand_over(self, root: Path) -> None:
+        self.handed.append(root)
+
+    def run(self, argv: object, cwd: Path, home: Path, label: str) -> RunResult:
+        self.ran.append((cwd, home))
+        return RunResult(("t",), 0, "ok", False, None, 0.0)
+
+
+def test_the_tree_handed_over_is_the_tree_the_tests_run_in(tmp_path: Path) -> None:
+    sandbox = Recorder()
+    ws = TaskWorkspace(tmp_path, [], TASK.files)
+    tools = TaskTools(ws, sandbox, tmp_path / "h", None, ["t"], TASK.id)  # type: ignore[arg-type]
+    assert tools.run_tests() == "exit 0\nok"
+    assert sandbox.handed == [tmp_path] and sandbox.ran == [(tmp_path, tmp_path / "h")]
+
+
+def test_a_submit_in_the_turn_of_a_failed_setup_is_sent_back(tmp_path: Path) -> None:
+    setup = [sys.executable, "-c", "raise SystemExit(3)"]
+    run_tests = ToolCall("1", "run_tests", {})
+    out, model, _ = worker(tmp_path, [[run_tests, submit()], "stop", "stop"], setup=setup)
+    refused = model.received[1][1]
+    assert refused.is_error and "The setup command failed" in refused.content
+    assert out.status == "failed"
+
+
+def test_a_passing_run_is_reused_by_a_later_submit_after_two_writes(tmp_path: Path) -> None:
+    write = ToolCall("1", "write_file", {"path": "app.py", "content": "VALUE = 2\n"})
+    out, _, tools = worker(tmp_path, [[write, write], [ToolCall("2", "run_tests", {})], [submit()]])
+    assert out.status == "done" and tools.runs == 1
+
+
+def test_a_title_that_fills_the_subject_exactly_is_not_reported_as_cut() -> None:
+    room = 72 - len("feat(bump): ")
+    exact = TASK.model_copy(update={"title": "a" * room})
+    assert fallback_subject(exact, False) == (f"feat(bump): {'a' * room}", None)
+
+
+def test_a_title_cut_at_a_space_loses_the_trailing_space() -> None:
+    room = 72 - len("feat(bump): ")
+    spaced = TASK.model_copy(update={"title": "a" * (room - 1) + " bbbb"})
+    assert fallback_subject(spaced, False) == (
+        f"feat(bump): {'a' * (room - 1)}",
+        "commit subject for bump cut to 72 characters",
+    )
+
+
+def test_a_worker_gets_read_skill_only_when_skills_are_on_demand(tmp_path: Path) -> None:
+    _, model, _ = worker(tmp_path / "inline", [[submit()]])
+    assert "read_skill" not in [t.name for t in model.tools]
+    read = ToolCall("1", "read_skill", {"name": "AGENTS"})
+    write = ToolCall("2", "write_file", {"path": "app.py", "content": "VALUE = 2\n"})
+    out, model, _ = worker(
+        tmp_path / "lazy", [[read, write], [submit()]], skills_load="model_decides"
+    )
+    assert [t.name for t in model.tools][3] == "read_skill"
+    assert model.received[1][0].content == "Use uv." and out.status == "done"
+
+
+def test_a_done_task_has_no_reason_and_carries_the_subject_cut_note(tmp_path: Path) -> None:
+    long = TASK.model_copy(update={"title": "Make the value " + "much " * 20})
+    out, _, _ = worker(
+        tmp_path, [[ToolCall("1", "write_file", {"path": "app.py", "content": "VALUE = 2\n"})],
+                   [submit("not conventional")]], task=long
+    )  # fmt: skip
+    assert out.status == "done" and out.reason == ""
+    assert out.truncations == ["commit subject for bump cut to 72 characters"]
+
+
+def test_a_text_only_worker_is_nudged_with_the_worker_text_and_fails_with_empty_fields(
+    tmp_path: Path,
+) -> None:
+    out, model, _ = worker(tmp_path, ["thinking", "thinking again"])
+    assert model.nudges == ["Call submit_task now."]
+    assert (out.reason, out.summary, out.subject) == ("model stopped without submitting", "", "")
+
+
+def test_a_task_that_runs_out_of_turns_with_failing_tests_says_both(tmp_path: Path) -> None:
+    out, _, _ = worker(tmp_path, [[submit()] for _ in range(6)])
+    assert out.reason == "no submission after 6 turns; tests still fail"
