@@ -1893,8 +1893,10 @@ def test_pages_are_shown_with_their_shots_notes_and_blank_lines_between() -> Non
         "",
         "| | Before | After |",
         "|---|---|---|",
-        '| Desktop | <img src="https://u/1.png" alt="home base desktop" width="400"> '
-        "| screenshot not uploaded |",
+        (
+            '| Desktop | <img src="https://u/1.png" alt="home base desktop" width="400"> '
+            "| screenshot not uploaded |"
+        ),
         "| Mobile | no browser | no browser |",
         "",
         "**`x`** `/x` · Changed: —",

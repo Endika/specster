@@ -98,7 +98,8 @@ def test_the_push_carries_the_token(tmp_path: Path, removing: bool) -> None:
     url = str(remote)
     publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
     if removing:
-        assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+        removed = remove(git, url, TOKEN, "pr-7", tmp_path / "s")
+        assert removed is True
     assert git.pushed_with == [TOKEN] * (2 if removing else 1)
 
 
@@ -243,7 +244,8 @@ def test_remove_hands_the_token_to_git(tmp_path: Path) -> None:
     publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
     publish(git, url, TOKEN, "pr-8", {"a.json": b"1"}, tmp_path / "s")
     git.calls.clear()
-    assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+    removed = remove(git, url, TOKEN, "pr-7", tmp_path / "s")
+    assert removed is True
     assert git.calls[0] == ("remote_head", (url, EVIDENCE_BRANCH, TOKEN))
 
 
@@ -252,7 +254,8 @@ def test_remove_compares_trees_with_end_of_options(tmp_path: Path) -> None:
     url = str(remote)
     publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
     git.argv_log.clear()
-    assert remove(git, url, TOKEN, "pr-9", tmp_path / "s") is False
+    removed = remove(git, url, TOKEN, "pr-9", tmp_path / "s")
+    assert removed is False
     parses = [a for a in git.argv_log if "rev-parse" in a]
     assert parses
     assert all(a[a.index("rev-parse") + 1] == "--end-of-options" for a in parses)
@@ -263,7 +266,8 @@ def test_removing_the_last_folder_lists_the_tree_with_end_of_options(tmp_path: P
     url = str(remote)
     publish(git, url, TOKEN, "pr-7", {"a.json": b"1"}, tmp_path / "s")
     git.argv_log.clear()
-    assert remove(git, url, TOKEN, "pr-7", tmp_path / "s") is True
+    removed = remove(git, url, TOKEN, "pr-7", tmp_path / "s")
+    assert removed is True
     listings = [a for a in git.argv_log if "ls-tree" in a]
     assert len(listings) == 1
     assert listings[0][listings[0].index("ls-tree") + 1] == "--end-of-options"

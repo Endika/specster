@@ -455,9 +455,10 @@ def test_a_docker_socket_any_user_can_reach_fails_with_the_label_hint(
 
 
 def test_a_private_docker_socket_and_no_sandbox_identity_pass(
-    tmp_path: Path, short_dir: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, root_socket_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", unix_socket(short_dir / "d.sock", 0o600))
+    sock = unix_socket(root_socket_dir / "d.sock", 0o600)
+    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", sock)
     check_host(host_run(tmp_path), lambda _slot: None)
 
 
@@ -493,8 +494,10 @@ def test_known_spend_counts_only_the_configured_bots_runs(tmp_path: Path) -> Non
     run = spending_run(tmp_path, comments, bot_login="app[bot]")
     assert known_spend(run) == 1.0
     assert run.warnings == [
-        "identity.bot_login is app[bot] but the token acts as other[bot]; "
-        "Specster won't recognise its own comments",
+        (
+            "identity.bot_login is app[bot] but the token acts as other[bot]; "
+            "Specster won't recognise its own comments"
+        ),
         "1 previous runs have unknown cost and are not counted in the budget",
     ]
 

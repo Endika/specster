@@ -579,8 +579,12 @@ def test_an_exception_leaving_the_root_span_marks_it_with_its_class(
     tmp_path: Path, spans: Callable[[], list[ReadableSpan]]
 ) -> None:
     ctx = RunContext(env(tmp_path), tracker(), Config(), 7, 0.0, lambda: 0.0, "spec")
-    with pytest.raises(KeyError), run_module._RootSpan(ctx):
+
+    def fail() -> None:
         raise KeyError("x")
+
+    with pytest.raises(KeyError), run_module._RootSpan(ctx):
+        fail()
     [root] = spans()
     assert root.status.status_code == StatusCode.ERROR
     assert (root.attributes or {})["error.type"] == "KeyError"

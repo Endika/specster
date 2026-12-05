@@ -995,7 +995,8 @@ def test_a_server_that_dies_within_the_grace_period_has_exited(
 
 def test_read_regular_reads_no_more_than_the_limit(tmp_path: Path) -> None:
     (tmp_path / "f").write_bytes(b"0123456789")
-    assert _read_regular(os.open(tmp_path / "f", os.O_RDONLY), 4) == b"0123"
+    fd = os.open(tmp_path / "f", os.O_RDONLY)
+    assert _read_regular(fd, 4) == b"0123"
 
 
 def test_read_shots_reads_one_byte_past_each_limit_to_know_it_was_over(

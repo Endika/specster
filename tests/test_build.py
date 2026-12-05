@@ -1911,7 +1911,7 @@ def test_mise_is_installed_while_any_build_time_is_left(
         git,
         BuildConfig(tools={"node": "22"}),
         git.head(),
-        lambda: ToolsBox(),
+        ToolsBox,
         [],
         tmp_path,
         "Specster",

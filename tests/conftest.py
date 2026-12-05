@@ -1,10 +1,12 @@
 import functools
+import os
 import shutil
 import tempfile
 import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 from opentelemetry import metrics, trace
@@ -34,6 +36,22 @@ def short_dir() -> Iterator[Path]:
     path = Path(tempfile.mkdtemp(prefix="sp-", dir="/tmp"))
     yield path
     shutil.rmtree(path)
+
+
+@pytest.fixture
+def root_socket_dir(short_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """short_dir, where a *.sock reads as root's, as the host's Docker socket is: the docker image
+    check runs the suite as a sandbox slot, and a socket a slot owns is rightly refused."""
+    real = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        st = real(path, *args, **kwargs)
+        if not (str(path).startswith(f"{short_dir}/") and str(path).endswith(".sock")):
+            return st
+        return os.stat_result((*st[:4], 0, 0, *st[6:]))
+
+    monkeypatch.setattr(os, "stat", stat)
+    return short_dir
 
 
 @dataclass(frozen=True)
