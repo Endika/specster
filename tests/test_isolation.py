@@ -189,15 +189,15 @@ def test_daemon_runs_stops_at_the_first_run_that_cannot_fork(tmp_path: Path) -> 
     assert len(runner.calls) == 2
 
 
-def test_docker_socket_check_accepts_a_group_only_socket(tmp_path: Path) -> None:
-    path, failures = _docker_socket(tmp_path)
-    assert path == tmp_path / "docker.sock"
+def test_docker_socket_check_accepts_a_group_only_socket(short_dir: Path) -> None:
+    path, failures = _docker_socket(short_dir)
+    assert path == short_dir / "docker.sock"
     assert failures == []
     assert path.stat().st_mode & 0o777 == 0o660
 
 
 def test_docker_socket_check_reports_a_wrong_verdict(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, short_dir: Path
 ) -> None:
     seen: list[tuple[Path, int]] = []
 
@@ -207,7 +207,7 @@ def test_docker_socket_check_reports_a_wrong_verdict(
         return None if mode == 0o666 else "refused"
 
     monkeypatch.setattr(isolation, "docker_socket_problem", inverted)
-    path, failures = _docker_socket(tmp_path)
+    path, failures = _docker_socket(short_dir)
     assert seen == [(path, 0o666), (path, 0o660)]
     assert failures == [
         "a Docker socket every user can write was not refused",
@@ -392,8 +392,8 @@ class Rig:
 
 
 @pytest.fixture
-def rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, dead_pid: int) -> Rig:
-    rig = Rig(tmp_path, dead_pid)
+def rig(monkeypatch: pytest.MonkeyPatch, short_dir: Path, dead_pid: int) -> Rig:
+    rig = Rig(short_dir, dead_pid)
     monkeypatch.setenv(CANARY_ENV, CANARY)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(isolation, "Sandbox", lambda *args: FakeSandbox(rig, *args))

@@ -251,15 +251,15 @@ def test_a_refusal_that_cannot_be_stat_ed_names_the_error_that_caused_it(
     assert str(refusal) == "pkg/f.py: f.py: PermissionError"
 
 
-def test_a_socket_in_place_of_a_task_file_is_not_a_regular_file(tmp_path: Path) -> None:
-    unix_socket(tmp_path / "app.py", 0o600)
-    w = TaskWorkspace(tmp_path, [], ["app.py"])
+def test_a_socket_in_place_of_a_task_file_is_not_a_regular_file(short_dir: Path) -> None:
+    unix_socket(short_dir / "app.py", 0o600)
+    w = TaskWorkspace(short_dir, [], ["app.py"])
     with pytest.raises(ToolError) as e:
         w.original("app.py")
     assert str(e.value) == "app.py: app.py is not a regular file"
-    (tmp_path / "pkg").mkdir()
-    w = TaskWorkspace(tmp_path, [], ["pkg/new.py"])
-    unix_socket(tmp_path / "pkg" / "new.py", 0o600)
+    (short_dir / "pkg").mkdir()
+    w = TaskWorkspace(short_dir, [], ["pkg/new.py"])
+    unix_socket(short_dir / "pkg" / "new.py", 0o600)
     with pytest.raises(ToolError) as e:
         w.write_file("pkg/new.py", "x")
     assert str(e.value) == "pkg/new.py: new.py is not a regular file"

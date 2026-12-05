@@ -796,7 +796,8 @@ def test_a_reap_that_never_converges_says_how_the_slot_kept_growing() -> None:
 
 
 Call = tuple[tuple[Any, ...], dict[str, Any]]
-SLOT = Identity(SANDBOX_BASE_UID + 1, SANDBOX_BASE_UID + 1)
+# Not slot 1: the docker image check runs this suite as slot 1, which owns every file it makes.
+SLOT = Identity(SANDBOX_BASE_UID + 3, SANDBOX_BASE_UID + 3)
 
 
 def spy(

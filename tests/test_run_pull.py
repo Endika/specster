@@ -442,9 +442,9 @@ def test_an_unprivileged_host_fails_with_the_root_hint(
 
 
 def test_a_docker_socket_any_user_can_reach_fails_with_the_label_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, short_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sock = unix_socket(tmp_path / "docker.sock", 0o666)
+    sock = unix_socket(short_dir / "docker.sock", 0o666)
     monkeypatch.setattr(pull_request, "DOCKER_SOCKET", sock)
     failure = failure_of(lambda: check_host(host_run(tmp_path), lambda _slot: None))
     assert failure.message.startswith(f"{sock} is readable or writable by a sandbox uid, so a")
@@ -455,9 +455,9 @@ def test_a_docker_socket_any_user_can_reach_fails_with_the_label_hint(
 
 
 def test_a_private_docker_socket_and_no_sandbox_identity_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, short_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", unix_socket(tmp_path / "d.sock", 0o600))
+    monkeypatch.setattr(pull_request, "DOCKER_SOCKET", unix_socket(short_dir / "d.sock", 0o600))
     check_host(host_run(tmp_path), lambda _slot: None)
 
 
