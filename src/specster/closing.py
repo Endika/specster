@@ -3,9 +3,11 @@ import re
 _REPO = r"[\w.-]+/[\w.-]+"
 
 
+_HOST = r"(?:https?://[^\s/]+/|(?:www\.)?github\.com/)"
+
+
 def _url(name: str) -> str:
-    host = r"(?:https?://[^\s/]+/|(?:www\.)?github\.com/)"
-    return rf"{host}(?P<{name}_repo>{_REPO})/issues/(?P<{name}_n>\d+)"
+    return rf"{_HOST}(?P<{name}_repo>{_REPO})/issues/(?P<{name}_n>\d+)"
 
 
 # GitHub reads the URL of a Markdown link or an autolink right after the keyword, whatever the

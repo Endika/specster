@@ -1,5 +1,6 @@
 import dataclasses
 import json
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from specster.git import BOT_EMAIL, Author, Git
 from specster.github import Issue
 from specster.llm.base import ChatModel
 from specster.run import Env, main
+from specster.usecases import cleanup_phase
 from tests.fakes import FakeTracker, make_remote, make_repo
 from tests.test_evidence_branch import ls_tree
 
@@ -88,7 +90,9 @@ def git_files(repo: Path) -> set[Path]:
     return {p.relative_to(repo) for p in (repo / ".git").rglob("*")}
 
 
-def test_closing_a_specster_pr_removes_its_evidence(tmp_path: Path) -> None:
+def test_closing_a_specster_pr_removes_its_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     e, _, remote = world(tmp_path, "specster/issue-3")
     seed(tmp_path, remote, "pr-5", "pr-6")
     before, tr = scratches(), tracker()
@@ -98,13 +102,17 @@ def test_closing_a_specster_pr_removes_its_evidence(tmp_path: Path) -> None:
     assert tr.posted == [] and (tmp_path / "out.txt").read_text() == "outcome=cleaned\n"
     assert scratches() <= before
     assert git_files(e.workspace) == checkout
+    assert "specster: removed pr-5 from specster-evidence" in capsys.readouterr().err.splitlines()
     assert not (e.workspace / ".git" / "refs" / "specster").exists()
 
 
-def test_closing_a_pr_without_evidence_is_skipped(tmp_path: Path) -> None:
+def test_closing_a_pr_without_evidence_is_skipped(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     e, _, remote = world(tmp_path, "specster/issue-3")
     tr = tracker()
     assert go(e, tr) == 0
+    assert "specster: no pr-5 to remove" in capsys.readouterr().err.splitlines()
     seed(tmp_path, remote, "pr-6")
     assert go(e, tr) == 0
     assert ls_tree(remote, EVIDENCE_BRANCH) == ["pr-6/a.json"]
@@ -122,16 +130,22 @@ def test_closing_any_pr_of_this_repository_removes_its_evidence(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("head_repo", ["fork/r", None])
-def test_closing_a_fork_pr_touches_nothing(tmp_path: Path, head_repo: str | None) -> None:
+def test_closing_a_fork_pr_touches_nothing(
+    tmp_path: Path, head_repo: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
     e, _, remote = world(tmp_path, "specster/issue-3", head_repo=head_repo)
     seed(tmp_path, remote, "pr-5")
     tr = tracker()
     assert go(e, tr) == 0
     assert ls_tree(remote, EVIDENCE_BRANCH) == ["pr-5/a.json"]
     assert tr.posted == [] and (tmp_path / "out.txt").read_text() == "outcome=skipped\n"
+    assert (
+        "specster: skipped: not a pull request from this repository"
+        in capsys.readouterr().err.splitlines()
+    )
 
 
-def test_cleanup_failure_never_comments(tmp_path: Path) -> None:
+def test_cleanup_failure_never_comments(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     e, _, remote = world(tmp_path, "specster/issue-3")
     seed(tmp_path, remote, "pr-5")
     hook = remote / "hooks" / "pre-receive"
@@ -142,6 +156,8 @@ def test_cleanup_failure_never_comments(tmp_path: Path) -> None:
     assert ls_tree(remote, EVIDENCE_BRANCH) == ["pr-5/a.json"]
     assert tr.posted == [] and (tmp_path / "out.txt").read_text() == "outcome=error\n"
     assert scratches() <= before
+    prefix = "specster: could not remove pr-5 from specster-evidence: git push failed"
+    assert any(line.startswith(prefix) for line in capsys.readouterr().err.splitlines())
 
 
 def test_a_broken_config_during_cleanup_only_logs(tmp_path: Path) -> None:
@@ -153,10 +169,46 @@ def test_a_broken_config_during_cleanup_only_logs(tmp_path: Path) -> None:
     assert tr.posted == [] and (tmp_path / "out.txt").read_text() == "outcome=error\n"
 
 
-def test_an_unexpected_cleanup_error_still_writes_the_outcome(tmp_path: Path) -> None:
+def test_an_unexpected_cleanup_error_still_writes_the_outcome(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     e, _, _ = world(tmp_path, "specster/issue-3")
     before, tr = scratches(), tracker()
     # A NUL in the remote URL makes subprocess raise ValueError, outside git's own errors.
     assert go(dataclasses.replace(e, repo="o/r\0"), tr) == 1
     assert tr.posted == [] and (tmp_path / "out.txt").read_text() == "outcome=error\n"
     assert scratches() <= before
+    prefix = "specster: could not remove pr-5 from specster-evidence: ValueError: "
+    assert any(line.startswith(prefix) for line in capsys.readouterr().err.splitlines())
+
+
+def test_the_evidence_is_removed_with_the_token_over_the_servers_repository_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, _, _ = world(tmp_path, "specster/issue-3")
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_remove(_git: Git, url: str, token: str, folder: str, scratch: Path) -> bool:
+        calls.append((url, token, folder))
+        shutil.rmtree(scratch)
+        return True
+
+    monkeypatch.setattr(cleanup_phase, "remove", fake_remove)
+    assert go(e, tracker()) == 0
+    assert calls == [(f"{e.server_url}/o/r.git", "ghs_TOKEN", "pr-5")]
+
+
+def test_the_scratch_repository_is_initialised_without_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, _, _ = world(tmp_path, "specster/issue-3")
+    argvs: list[tuple[str, ...]] = []
+    original = Git.run
+
+    def spy(self: Git, *args: str, **kwargs: object) -> str:
+        argvs.append(args)
+        return original(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Git, "run", spy)
+    assert go(e, tracker()) == 0
+    assert argvs[0] == ("init", "-q", "--template=")

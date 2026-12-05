@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from specster.config import Config, ConfigError, load_config
 
@@ -28,6 +29,15 @@ def test_unknown_key_names_the_key(tmp_path: Path) -> None:
 def test_invalid_value_names_key_and_reason(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match=r"trust\.comments"):
         load_config(write(tmp_path, "trust:\n  comments: everyone\n"))
+
+
+def test_every_invalid_key_is_listed_on_its_own_line(tmp_path: Path) -> None:
+    path = write(tmp_path, "trust:\n  comments: everyone\npersona:\n  humour: light\n")
+    with pytest.raises(ConfigError) as e:
+        load_config(path)
+    lines = str(e.value).split("\n")
+    assert lines[0] == f"{path}:"
+    assert [line.split(":")[0] for line in lines[1:]] == ["trust.comments", "persona.humour"]
 
 
 def test_fixed_closing_line_requires_text(tmp_path: Path) -> None:
@@ -162,3 +172,25 @@ def test_preview_timeout_is_capped(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match=r"build\.preview\.ready_timeout_s"):
         load_config(path)
+
+
+def test_invalid_yaml_is_reported_with_its_path(tmp_path: Path) -> None:
+    path = write(tmp_path, "models: [unclosed\n")
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    assert str(err.value).startswith(f"{path}: invalid YAML: ")
+
+
+def test_an_error_without_a_location_is_reported_at_the_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_raw: object) -> Config:
+        raise ValidationError.from_exception_data(
+            "Config", [{"type": "value_error", "loc": (), "input": {}, "ctx": {"error": "boom"}}]
+        )
+
+    monkeypatch.setattr(Config, "model_validate", fail)
+    path = write(tmp_path, "persona: {}\n")
+    with pytest.raises(ConfigError) as err:
+        load_config(path)
+    assert str(err.value) == f"{path}:\n(root): Value error, boom"

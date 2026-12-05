@@ -159,3 +159,58 @@ def test_metrics_marker_round_trips_the_new_fields() -> None:
     assert last_marker(encode_marker(m)) == m
     assert (m.tasks_escalated, m.evidence_items, m.evidence_problems) == (1, 3, 2)
     assert sample().tasks_escalated == 0
+
+
+def test_a_marker_escapes_both_angle_brackets_in_its_data() -> None:
+    marker = encode_marker(sample(warnings=["<b>"]))
+    assert '"warnings":["\\u003cb\\u003e"]' in marker
+    assert marker.count("<") == 1
+
+
+def test_a_corrupt_marker_does_not_hide_the_ones_after_it() -> None:
+    good = sample(cost_usd=0.2)
+    body = "<!-- specster:metrics {not json} -->\n" + encode_marker(good)
+    assert extract_markers(body) == [good]
+
+
+def test_a_marker_starting_at_the_second_character_is_found() -> None:
+    real = sample(cost_usd=0.2)
+    assert last_marker(" " + encode_marker(real)) == real
+
+
+def test_a_plan_marker_starting_at_the_second_character_is_found() -> None:
+    found = last_plan_marker(" " + plan_marker([{"id": "a"}]))
+    assert found is not None and found[0] == [{"id": "a"}]
+
+
+def test_a_plan_is_hashed_with_its_keys_sorted_whatever_order_the_marker_wrote() -> None:
+    text = '{"tasks":[],"evidence":[]}'
+    digest = hashlib.sha256(b'{"evidence":[],"tasks":[]}').hexdigest()
+    found = last_plan_marker(f"<!-- specster:plan {text} sha256={digest} -->")
+    assert found == ({"tasks": [], "evidence": []}, digest)
+
+
+def test_spent_rounds_to_six_decimals() -> None:
+    assert spent([sample(cost_usd=0.1234567)]) == (0.123457, 0)
+
+
+def test_an_override_wins_over_the_default_price_of_an_anthropic_model() -> None:
+    price = PriceEntry(input=1, output=2, cache_read=0, cache_write=0)
+    u = Usage(input_tokens=1_000_000, output_tokens=1_000_000)
+    assert cost_usd("anthropic", "claude-opus-5-5", u, {"claude-opus-5-5": price}) == 3.0
+    assert cost_usd("anthropic", "claude-mine", u, {"claude-mine": price}) == 3.0
+
+
+def test_cache_writes_add_to_the_cost() -> None:
+    u = Usage(
+        input_tokens=1_000_000,
+        cache_read_tokens=1_000_000,
+        cache_write_tokens=1_000_000,
+        output_tokens=1_000_000,
+    )
+    assert cost_usd("anthropic", "claude-opus-5-5", u, {}) == 4.0 + 0.2 + 5.0 + 20.0
+
+
+def test_a_cost_is_rounded_to_six_decimals() -> None:
+    price = PriceEntry(input=0.5, output=0, cache_read=0, cache_write=0)
+    assert cost_usd("x", "m", Usage(input_tokens=3), {"m": price}) == 0.000002

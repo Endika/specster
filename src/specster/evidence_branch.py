@@ -57,7 +57,17 @@ def publish(
     placed = {f"{folder}/{name}": data for name, data in files.items()}
     _check([f"{folder}/", *placed])
     message = f"evidence: {folder} [skip ci]"
-    sha = _update(git, url, token, folder, placed, message, scratch, removing=False)
+    sha = _update(
+        git,
+        url,
+        token,
+        folder,
+        placed,
+        message,
+        scratch,
+        # Every use of `removing` is a truthiness test, so False and None behave alike.
+        removing=False,  # pragma: no mutate
+    )
     assert sha is not None
     return sha
 

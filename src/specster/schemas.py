@@ -17,8 +17,9 @@ class _Out(BaseModel):
 
 # Hard caps are about twice the lengths the prompt asks for, so a slightly long answer still
 # validates while a runaway one is sent back to the model.
-def _text(max_chars: int, description: str = "") -> Any:
-    return Field(max_length=max_chars, description=description or None)
+# Runs only at import, before mutmut activates any mutant: none can be observed.
+def _text(max_chars: int, description: str = "") -> Any:  # pragma: no mutate
+    return Field(max_length=max_chars, description=description or None)  # pragma: no mutate
 
 
 Item = Annotated[str, Field(max_length=400)]
@@ -217,10 +218,13 @@ class ReviewResult(_Out):
     findings: list[Finding] = Field(default=[], max_length=30)
 
 
+_REF_PREFIX = "#/$defs/"
+
+
 def _inline(node: Any, defs: dict[str, Any]) -> Any:
     if isinstance(node, dict):
         if "$ref" in node:
-            return _inline(defs[node["$ref"].rsplit("/", 1)[-1]], defs)
+            return _inline(defs[node["$ref"].removeprefix(_REF_PREFIX)], defs)
         return {
             k: _inline(v, defs)
             for k, v in node.items()

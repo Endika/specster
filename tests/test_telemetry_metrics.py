@@ -3,10 +3,13 @@ from pathlib import Path
 
 import pytest
 from opentelemetry import metrics
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from specster.config import ModelConfig
 from specster.llm.base import ChatModel, ToolCall
+from specster.metrics import RoleMetrics, RunMetrics
 from specster.run import main
+from specster.telemetry_metrics import record_run
 from tests.conftest import Point
 from tests.fakes import FakeTracker, ScriptBook, ScriptedModel
 from tests.test_run import SPEC, env, run, tracker
@@ -42,6 +45,17 @@ def test_the_next_test_starts_without_the_last_tests_points(metric_points: Point
     metrics.get_meter("specster").create_gauge("specster.test.leftover").set(2)
     assert [p.value for p in named(metric_points(), "specster.test.leftover")] == [2]
     assert metric_points() == []
+
+
+def test_the_gauges_belong_to_the_specster_meter(
+    metric_reader: InMemoryMetricReader, metric_points: Points
+) -> None:
+    metric_points()
+    record_run("o/r", "spec", ("spec", None))
+    data = metric_reader.get_metrics_data()
+    assert data is not None
+    scopes = {sm.scope.name for rm in data.resource_metrics for sm in rm.scope_metrics}
+    assert scopes == {"specster"}
 
 
 def test_a_spec_run_records_its_gauges(tmp_path: Path, metric_points: Points) -> None:
@@ -154,3 +168,124 @@ def test_a_fix_run_records_its_phase_and_its_build(tmp_path: Path, metric_points
     assert len(named(points, "specster.runs", base)) == 1
     done = named(points, "specster.build.tasks", base | {"specster.state": "done"})
     assert [p.value for p in done] == [1] and named(points, "specster.build.evidence") == []
+
+
+_BASE_KEYS = {"specster.repo", "specster.phase", "specster.outcome"}
+Gauges = dict[tuple[str, frozenset[tuple[str, object]]], tuple[float, str]]
+
+
+def gauges(points: list[Point]) -> Gauges:
+    return {
+        (p.name, frozenset((k, v) for k, v in p.attributes.items() if k not in _BASE_KEYS)): (
+            p.value,
+            p.unit,
+        )
+        for p in points
+    }
+
+
+def key(name: str, **extra: str) -> tuple[str, frozenset[tuple[str, object]]]:
+    return name, frozenset(extra.items())
+
+
+FULL = RunMetrics(
+    run_id="r",
+    outcome="spec",
+    provider="p",
+    model="m",
+    input_tokens=11,
+    output_tokens=12,
+    cache_read_tokens=13,
+    cache_write_tokens=14,
+    cost_usd=1.5,
+    duration_s=2.5,
+    turns=3,
+    files_read=["a", "b"],
+    comments_included=4,
+    comments_untrusted=5,
+    comments_after_label=6,
+    comments_edited_after_label=7,
+    hidden_removed=8,
+    skills_available=["s1", "s2", "s3"],
+    skills_read=["s1"],
+    skills_inlined=["s2", "s3"],
+    truncations=["t"],
+    warnings=["w1", "w2"],
+    roles={
+        "planner": RoleMetrics(
+            provider="anthropic",
+            model="claude-x",
+            input_tokens=21,
+            output_tokens=22,
+            cache_read_tokens=23,
+            cache_write_tokens=24,
+            cost_usd=0.25,
+            turns=9,
+        )
+    },
+    tasks_total=31,
+    tasks_done=32,
+    tasks_escalated=33,
+    test_runs=34,
+    parallel_used=35,
+    review_rounds=36,
+    evidence_items=41,
+    evidence_pages=42,
+    evidence_problems=43,
+)
+_TOKENS = {"input": 11, "output": 12, "cache_read": 13, "cache_write": 14}
+_ROLE_TOKENS = {"input": 21, "output": 22, "cache_read": 23, "cache_write": 24}
+_WHO = {
+    "specster.role": "planner",
+    "gen_ai.provider.name": "anthropic",
+    "gen_ai.request.model": "claude-x",
+}
+
+
+def common() -> Gauges:
+    out: Gauges = {
+        key("specster.runs"): (1, "1"),
+        key("specster.run.cost"): (1.5, "USD"),
+        key("specster.run.duration"): (2.5, "s"),
+        key("specster.run.turns"): (3, "1"),
+        key("specster.run.truncations"): (1, "1"),
+        key("specster.run.warnings"): (2, "1"),
+        key("specster.role.cost", **_WHO): (0.25, "USD"),
+        key("specster.role.turns", **_WHO): (9, "1"),
+    }
+    for kind, n in _TOKENS.items():
+        out[key("specster.run.tokens", **{"specster.token.type": kind})] = (n, "1")
+    for kind, n in _ROLE_TOKENS.items():
+        out[key("specster.role.tokens", **_WHO, **{"specster.token.type": kind})] = (n, "1")
+    return out
+
+
+def test_a_spec_run_records_every_number_with_its_unit(metric_points: Points) -> None:
+    record_run("o/r", "spec", ("spec", FULL))
+    expected = common()
+    for kind, n in (("included", 4), ("untrusted", 5), ("after_label", 6)):
+        expected[key("specster.spec.comments", **{"specster.kind": kind})] = (n, "1")
+    expected[key("specster.spec.comments", **{"specster.kind": "edited_after_label"})] = (7, "1")
+    expected[key("specster.spec.files_read")] = (2, "1")
+    expected[key("specster.spec.hidden_removed")] = (8, "1")
+    for kind, n in (("available", 3), ("read", 1), ("inlined", 2)):
+        expected[key("specster.spec.skills", **{"specster.kind": kind})] = (n, "1")
+    assert gauges(metric_points()) == expected
+
+
+def test_a_build_records_its_tasks_counters_and_evidence(metric_points: Points) -> None:
+    record_run("o/r", "build", ("pr_opened", FULL))
+    expected = common()
+    for state, n in (("total", 31), ("done", 32), ("escalated", 33)):
+        expected[key("specster.build.tasks", **{"specster.state": state})] = (n, "1")
+    expected[key("specster.build.test_runs")] = (34, "1")
+    expected[key("specster.build.parallel")] = (35, "1")
+    expected[key("specster.build.review_rounds")] = (36, "1")
+    for state, n in (("items", 41), ("pages", 42), ("problems", 43)):
+        expected[key("specster.build.evidence", **{"specster.state": state})] = (n, "1")
+    assert gauges(metric_points()) == expected
+
+
+def test_a_run_without_metrics_records_only_the_run(metric_points: Points) -> None:
+    record_run("o/r", "build", ("error", None))
+    assert gauges(metric_points()) == {key("specster.runs"): (1, "1")}
