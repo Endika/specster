@@ -126,7 +126,8 @@ class _Reader:
         marked = [self.answered_at[key]] if key in self.answered_at else []
         since = max([*replied, *marked], default=None)
         entries: list[str] = []
-        live = included = 0
+        live = False
+        included = 0
         for c in ordered:
             if self.own(c):
                 text = sanitize(own_text(c.body)).text
@@ -147,7 +148,7 @@ class _Reader:
             included += 1
             changed = c.edited_at if c.edited_at is not None else c.created_at
             if since is None or max(c.created_at, changed) > since:
-                live += 1
+                live = True
         if not live:
             self.answered += 1 if included else 0
             return None
