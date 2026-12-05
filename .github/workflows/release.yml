@@ -19,3 +19,40 @@ jobs:
       pull-requests: write
     uses: Endika/.github/.github/workflows/release-please.yml@v1
     secrets: inherit
+
+  image:
+    name: publish image and move major tag
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/endika/specster:v${{ needs.release-please.outputs.version }}
+            ghcr.io/endika/specster:v${{ needs.release-please.outputs.major }}
+      # release-please tags as specster-vX.Y.Z (component prefix); action.yml and users
+      # reference vX.Y.Z and vMAJOR, so both git tags and image tags use that form.
+      - name: "tag vX.Y.Z and point vMAJOR at this release"
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+          VERSION: v${{ needs.release-please.outputs.version }}
+          MAJOR: v${{ needs.release-please.outputs.major }}
+        run: |
+          git tag "$VERSION" "$TAG"
+          git tag -f "$MAJOR" "$TAG"
+          git push origin "refs/tags/$VERSION"
+          git push -f origin "refs/tags/$MAJOR"
