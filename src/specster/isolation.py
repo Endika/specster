@@ -230,7 +230,8 @@ def _docker_socket(scratch: Path) -> tuple[Path, list[str]]:
 
 def isolation_check(scratch: Path) -> list[str]:
     """Run a probe in a sandbox slot against planted secrets; return every way it got through."""
-    canary = os.environ.get(CANARY_ENV, "")
+    # Any default shorter than _MIN_CANARY is refused the same way.
+    canary = os.environ.get(CANARY_ENV, "")  # pragma: no mutate
     if len(canary) < _MIN_CANARY:
         return [
             f"{CANARY_ENV} is not set (or shorter than {_MIN_CANARY} chars): "
