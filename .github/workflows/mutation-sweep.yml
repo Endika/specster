@@ -1,0 +1,61 @@
+name: Mutation sweep
+
+on:
+  push:
+    branches: ['mutation-sweep-**']
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        run: |
+          source mutation/sweep.env
+          echo "shards=$(seq 0 $((SHARDS - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  sweep:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: make install
+      - name: mutmut
+        run: |
+          source mutation/sweep.env
+          # mutation/pending.txt: one mutant name per line, dealt round-robin across shards.
+          names=$(awk -v n="$SHARDS" -v s="${{ matrix.shard }}" 'NR % n == s' mutation/pending.txt)
+          [ -n "$names" ] || exit 0
+          uv run --locked mutmut run --max-children "$(nproc)" $names
+      - name: Kill matrix
+        run: |
+          source mutation/sweep.env
+          [ "${KILL_MATRIX:-0}" = 1 ] || exit 0
+          mkdir -p report
+          uv run --locked python mutation/kill-matrix.py mutation/pending.txt report/kill-matrix.json
+      - name: Pack results
+        if: always()
+        run: |
+          uv run --locked python mutation/survivors.py report | tail -1
+          find mutants -name '*.meta' | tar czf metas.tgz -T -
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: mutation-${{ matrix.shard }}
+          path: |
+            metas.tgz
+            report/survivors.json
+            report/kill-matrix.json
