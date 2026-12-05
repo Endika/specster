@@ -1,14 +1,16 @@
+import io
 import json
 import os
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -16,6 +18,7 @@ from specster import sandbox, sandbox_exec
 from specster.isolation import RESUMER, STOPPER, daemon_runs, subreaper
 from specster.sandbox import (
     SANDBOX_BASE_UID,
+    Identity,
     RunResult,
     Sandbox,
     SandboxError,
@@ -24,7 +27,7 @@ from specster.sandbox import (
     scratch_dir,
     slot_identity,
 )
-from tests.fakes import make_repo, unix_socket
+from tests.fakes import make_repo
 
 PY = sys.executable
 ROOT_ONLY = pytest.mark.skipif(
@@ -67,7 +70,7 @@ def test_the_child_sees_only_the_minimal_environment(
     res = box(tmp_path, env={"CI": "1"}).run([PY, "-c", code], tmp_path, home(tmp_path), "tests")
     seen = json.loads(res.output)
     assert res.ok and "ANTHROPIC_API_KEY" not in seen and seen["CI"] == "1"
-    assert seen["HOME"] == str(home(tmp_path))
+    assert seen["HOME"] == str(home(tmp_path)) and seen["LANG"] == "C.UTF-8"
     assert seen["TMPDIR"] == str(home(tmp_path) / "tmp")
     assert set(seen) <= {"PATH", "HOME", "LANG", "TMPDIR", "CI", "LC_CTYPE"}
 
@@ -117,11 +120,6 @@ def test_long_output_keeps_the_tail_and_reports_the_cut(tmp_path: Path) -> None:
     assert res.output.rstrip().endswith("END") and len(res.output.encode()) <= 2048
     assert res.truncation is not None
     assert res.truncation.startswith("tests a: output cut to the last 2 KB")
-
-
-def test_a_missing_command_is_a_failed_run(tmp_path: Path) -> None:
-    res = box(tmp_path).run(["/nonexistent/tool"], tmp_path, home(tmp_path), "setup")
-    assert res.exit_code == 127 and not res.ok
 
 
 def test_a_file_past_the_size_limit_fails_the_run_and_says_why(tmp_path: Path) -> None:
@@ -204,7 +202,11 @@ def test_lock_down_never_follows_a_symlinked_credential_file(tmp_path: Path) -> 
     done = lock_down(tmp_path / "repo", git, {"GOOGLE_APPLICATION_CREDENTIALS": str(google)})
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
     skipped = [d for d in done if d.startswith("skipped") and "symlink" in d]
-    assert len(skipped) == 2 and not any(d.startswith("locked") for d in done)
+    assert sorted(skipped) == sorted(
+        f"skipped {p}: a symlink, not followed"
+        for p in (tmp_path / "repo" / "gha-creds-link.json", google)
+    )
+    assert not any(d.startswith("locked") for d in done)
 
 
 def test_the_scratch_dir_can_be_traversed_but_not_listed() -> None:
@@ -227,11 +229,28 @@ def test_without_an_identity_hand_over_changes_nothing(tmp_path: Path) -> None:
     assert (tmp_path / "f").stat().st_uid == os.geteuid()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="only meaningful unprivileged")
-def test_the_build_refuses_to_start_unprivileged() -> None:
-    require_root(None)
-    with pytest.raises(SandboxError, match="must start as root"):
-        require_root(slot_identity(1))
+@pytest.mark.parametrize(
+    ("euid", "identity", "refused"),
+    [
+        (0, slot_identity(1), False),
+        (1, slot_identity(1), True),
+        (1000, slot_identity(1), True),
+        (1000, None, False),
+    ],
+)
+def test_the_build_refuses_to_start_unprivileged(
+    monkeypatch: pytest.MonkeyPatch, euid: int, identity: Identity | None, refused: bool
+) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: euid)
+    if not refused:
+        require_root(identity)
+        return
+    with pytest.raises(SandboxError) as caught:
+        require_root(identity)
+    assert str(caught.value) == (
+        "the build phase runs tests as unprivileged sandbox uids and must start as root,"
+        " as the Docker action does"
+    )
 
 
 @ROOT_ONLY
@@ -278,7 +297,7 @@ def test_hand_over_gives_away_the_whole_tree_but_the_kept_names(sandbox_dir: Pat
 
 def test_every_slot_has_its_own_uid_and_gid() -> None:
     ids = [slot_identity(n) for n in range(9)]
-    assert ids[0].uid == SANDBOX_BASE_UID == ids[0].gid and len({i.uid for i in ids}) == 9
+    assert ids == [Identity(SANDBOX_BASE_UID + n, SANDBOX_BASE_UID + n) for n in range(9)]
     with pytest.raises(ValueError, match="outside"):
         slot_identity(9)
 
@@ -515,15 +534,45 @@ def test_lock_down_closes_the_workspace_and_the_runner_dirs_to_other_users(
     assert f"skipped {tmp_path / 'missing'}: no such directory" in done
 
 
-def test_a_docker_socket_other_users_can_reach_stops_the_build(short_dir: Path) -> None:
-    assert sandbox.docker_socket_problem(short_dir / "none.sock") is None
-    ok = sandbox.docker_socket_problem(unix_socket(short_dir / "ok.sock", 0o660))
-    # Run by a worker, the socket is the slot uid's own, which is refused just the same.
-    slots = range(SANDBOX_BASE_UID, SANDBOX_BASE_UID + 9)
-    assert (ok is not None) == (os.getuid() in slots)
-    for mode in (0o666, 0o664, 0o662):
-        problem = sandbox.docker_socket_problem(unix_socket(short_dir / f"{mode:o}.sock", mode))
-        assert problem is not None and "readable or writable by a sandbox uid" in problem
+class SocketStat:
+    def __init__(self, mode: int, uid: int, gid: int) -> None:
+        self._stat = os.stat_result((stat.S_IFSOCK | mode, 1, 1, 1, uid, gid, 0, 0, 0, 0))
+
+    def stat(self) -> os.stat_result:
+        return self._stat
+
+    def __str__(self) -> str:
+        return "/run/docker.sock"
+
+
+@pytest.mark.parametrize(
+    ("mode", "uid", "gid", "refused"),
+    [
+        (0o660, 0, 0, False),
+        (0o661, 0, 0, False),
+        (0o662, 0, 0, True),
+        (0o664, 0, 0, True),
+        (0o666, 0, 0, True),
+        (0o660, SANDBOX_BASE_UID - 1, 0, False),
+        (0o660, SANDBOX_BASE_UID, 0, True),
+        (0o660, SANDBOX_BASE_UID + 8, 0, True),
+        (0o660, SANDBOX_BASE_UID + 9, 0, False),
+        (0o660, 0, SANDBOX_BASE_UID - 1, False),
+        (0o660, 0, SANDBOX_BASE_UID, True),
+        (0o660, 0, SANDBOX_BASE_UID + 8, True),
+        (0o660, 0, SANDBOX_BASE_UID + 9, False),
+    ],
+)
+def test_a_docker_socket_other_users_can_reach_stops_the_build(
+    mode: int, uid: int, gid: int, refused: bool
+) -> None:
+    problem = sandbox.docker_socket_problem(cast(Path, SocketStat(mode, uid, gid)))
+    assert problem == (
+        "/run/docker.sock is readable or writable by a sandbox uid, so a test could drive Docker "
+        "as root; do not mount the Docker socket into Specster's container, or make it 0660"
+        if refused
+        else None
+    )
 
 
 def owners(top: Path) -> set[tuple[int, int]]:
@@ -570,7 +619,8 @@ def test_started_server_runs_until_stopped(sandbox_dir: Path) -> None:
     assert server.alive()
     result = server.stop()
     assert not server.alive()
-    assert "up" in result.output
+    assert result.exit_code == -signal.SIGKILL and result.timed_out is False
+    assert result.output.startswith("up\n") and result.output.endswith("serve: killed by SIGKILL\n")
     assert server.stop() == result
 
 
@@ -602,17 +652,6 @@ def _dead(pid: int) -> bool:
     except OSError:
         return True
     return state in ("Z", "X")
-
-
-def test_stop_of_a_server_that_already_exited_gives_its_own_code(sandbox_dir: Path) -> None:
-    sb = box(sandbox_dir)
-    home = sb.new_home(sandbox_dir, "home")
-    server = sb.start([PY, "-c", "print('bye'); raise SystemExit(3)"], sandbox_dir, home, "serve")
-    deadline = time.monotonic() + 10
-    while server.alive() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    result = server.stop()
-    assert result.exit_code == 3 and "bye" in result.output and not result.timed_out
 
 
 @ROOT_ONLY
@@ -663,9 +702,687 @@ def test_the_recheck_kills_what_is_left_and_reports_nothing_once_it_is_gone() ->
 
 def test_a_reap_that_never_converges_says_how_the_slot_kept_growing() -> None:
     trace = sandbox._ReapTrace(rounds=3, first_seen={2**22 + 1: 0, 2**22 + 2: 3})
-    trace.scans = [(0, 64, 0, 0.001), (1, 60, 5, 0.08), (2, 62, 7, 0.09), (3, 61, 4, 0.2)]
+    trace.scans = [(0, 64, 0, 0.5), (1, 60, 5, 2.0), (2, 62, 7, 3.0), (3, 61, 4, 8.0)]
     message = trace.report(61007, {2**22 + 1: "R", 2**22 + 2: "R"}, 37.5)
     assert "2 left after 3 rounds in 37.5 s; 16 born after the first scan" in message
-    assert "scans 4, median 90 ms, max 200 ms" in message
+    assert "scans 4, median 3000 ms, max 8000 ms" in message
     assert "last scans (live/born): 64/0 60/5 62/7 61/4" in message
     assert f"{2**22 + 1} (gone), {2**22 + 2} (gone)" in message
+
+
+Call = tuple[tuple[Any, ...], dict[str, Any]]
+SLOT = Identity(SANDBOX_BASE_UID + 1, SANDBOX_BASE_UID + 1)
+
+
+def spy(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Any,
+    name: str,
+    replace: Callable[..., Any] | None = None,
+) -> list[Call]:
+    calls: list[Call] = []
+    real = getattr(target, name)
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        return (replace or real)(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, wrapper)
+    return calls
+
+
+class Clock:
+    def __init__(self, now: float = 0.0, step: float = 0.0) -> None:
+        self.now = now
+        self.step = step
+        self.sleeps: list[Any] = []
+
+    def monotonic(self) -> float:
+        now = self.now
+        self.now += self.step
+        return now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    fake = Clock()
+    monkeypatch.setattr(sandbox, "time", fake)
+    return fake
+
+
+@pytest.fixture
+def chowns(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int, int, bool, bool]]:
+    calls: list[tuple[str, int, int, bool, bool]] = []
+
+    def chown(
+        path: Any, uid: int, gid: int, *, dir_fd: int | None = None, follow_symlinks: bool = True
+    ) -> None:
+        calls.append((str(path), uid, gid, dir_fd is not None, follow_symlinks))
+
+    monkeypatch.setattr(os, "chown", chown)
+    return calls
+
+
+class ProcTree:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def put(self, pid: int, *lines: str) -> None:
+        (self.root / str(pid)).mkdir()
+        (self.root / str(pid) / "status").write_text("\n".join(lines) + "\n")
+
+
+@pytest.fixture
+def proc_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ProcTree:
+    root = tmp_path / "proc"
+    root.mkdir()
+    real_path, real_glob = Path, Path.glob
+
+    def redirect(arg: Any) -> Path:
+        if isinstance(arg, str) and (arg == "/proc" or arg.startswith("/proc/")):
+            return real_path(root, arg.removeprefix("/proc").lstrip("/"))
+        return real_path(arg)
+
+    # The scan order of a real /proc is the pid order; a directory listing has none.
+    monkeypatch.setattr(Path, "glob", lambda self, pattern: iter(sorted(real_glob(self, pattern))))
+    monkeypatch.setattr(sandbox, "Path", redirect)
+    return ProcTree(root)
+
+
+def script_pids(monkeypatch: pytest.MonkeyPatch, *scans: list[int]) -> list[int]:
+    queue = list(scans)
+    asked: list[int] = []
+
+    def live(uid: int) -> list[int]:
+        asked.append(uid)
+        return list(queue.pop(0) if len(queue) > 1 else queue[0])
+
+    monkeypatch.setattr(sandbox, "_live_pids", live)
+    return asked
+
+
+def record_signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[int], int]]:
+    sent: list[tuple[list[int], int]] = []
+    monkeypatch.setattr(sandbox, "_signal_all", lambda pids, sig: sent.append((list(pids), sig)))
+    return sent
+
+
+def test_a_scan_lists_the_slots_processes_with_their_state_and_parent(proc_tree: ProcTree) -> None:
+    uid = "61001\t61001\t61001\t61001"
+    proc_tree.put(1, "State:\tS (sleeping)", "Uid:\t61001")
+    (proc_tree.root / "1" / "status").unlink()
+    (proc_tree.root / "1" / "status").mkdir()
+    proc_tree.put(10, "Name:\ta:b", "State:\tS (sleeping)", "PPid:\t5", f"Uid:\t{uid}")
+    proc_tree.put(11, "State:\tZ (zombie)", "PPid:\t7", f"Uid:\t{uid}")
+    proc_tree.put(12, "State:\tS (sleeping)", "PPid:\t5", "Uid:\t61002\t61002\t61002\t61002")
+    proc_tree.put(13, "PPid:\t5", f"Uid:\t{uid}")
+    proc_tree.put(14, "State:\tR (running)", "PPid:\t0", "Uid:\t0\t61001\t0\t0")
+    proc_tree.put(15, "State:\tS (sleeping)", f"Uid:\t{uid}")
+    proc_tree.put(16, "State:\tS (sleeping)", "PPid:\t5")
+    assert sandbox._scan(SANDBOX_BASE_UID + 1) == {
+        10: ("S", "5"),
+        11: ("Z", "7"),
+        14: ("R", "0"),
+        15: ("S", ""),
+    }
+    assert sandbox._scan(SANDBOX_BASE_UID + 9) == {}
+
+
+def test_a_status_is_the_parsed_file_or_none_for_a_process_that_is_gone(
+    proc_tree: ProcTree,
+) -> None:
+    proc_tree.put(10, "Name:\ta:b", "State:\tS (sleeping)")
+    expected = {"Name": "\ta:b", "State": "\tS (sleeping)"}
+    assert sandbox._status(10) == expected == sandbox._status("10")
+    assert sandbox._status(11) is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "pending"),
+    [
+        ({"SigPnd": "0000000000000100"}, True),
+        ({"ShdPnd": "0000000000000100"}, True),
+        ({"SigPnd": "0000000000000100", "ShdPnd": "0000000000000001"}, True),
+        ({"SigPnd": "1ff"}, True),
+        ({"SigPnd": "ff"}, False),
+        ({"ShdPnd": "1ff"}, True),
+        ({"ShdPnd": "ff"}, False),
+        ({"SigPnd": "0000000000000080", "ShdPnd": "0000000000000200"}, False),
+        ({"SigPnd": "400"}, False),
+        ({"SigPnd": "", "ShdPnd": " "}, False),
+        ({}, False),
+    ],
+)
+def test_a_pending_sigkill_is_read_from_either_signal_mask(
+    fields: dict[str, str], pending: bool
+) -> None:
+    assert sandbox._kill_pending(fields) is pending
+
+
+def test_a_survivor_is_described_with_its_state_parent_and_pending_kill(
+    proc_tree: ProcTree,
+) -> None:
+    proc_tree.put(50, "State:\tS (sleeping)", "PPid:\t1")
+    proc_tree.put(51, "Name:\tx")
+    proc_tree.put(52, "State:\tR (running)", "PPid:\t0")
+    proc_tree.put(53, "State:\tR (running)", "PPid:\t")
+    proc_tree.put(54, "State:\tR (running)", "PPid:\t99", "SigPnd:\t0000000000000100")
+    proc_tree.put(55, "State:\tS (sleeping)", "PPid:\t98")
+    proc_tree.put(98, "State:\tD (disk sleep)", "ShdPnd:\t0000000000000100")
+    proc_tree.put(56, "State:\tS (sleeping)", "PPid:\t97")
+    proc_tree.put(97, "Name:\tparent")
+    described = [sandbox._survivor(pid, 4) for pid in (50, 51, 52, 53, 54, 55, 56, 404)]
+    assert described == [
+        "50 S ppid 1 first seen round 4 SIGKILL not pending",
+        "51 ? ppid ? first seen round 4 SIGKILL not pending",
+        "52 R ppid 0 first seen round 4 SIGKILL not pending",
+        "53 R ppid  first seen round 4 SIGKILL not pending",
+        "54 R ppid 99 parent gone first seen round 4 SIGKILL pending",
+        "55 S ppid 98 parent D SIGKILL pending first seen round 4 SIGKILL not pending",
+        "56 S ppid 97 parent ? SIGKILL not pending first seen round 4 SIGKILL not pending",
+        "404 (gone)",
+    ]
+
+
+def test_the_report_names_when_a_survivor_was_first_seen_and_caps_the_lists(
+    proc_tree: ProcTree,
+) -> None:
+    proc_tree.put(50, "State:\tR (running)", "PPid:\t1")
+    proc_tree.put(51, "State:\tR (running)", "PPid:\t1")
+    trace = sandbox._ReapTrace(rounds=9, first_seen={50: 2})
+    trace.scans = [(n, n, 0, 0.001) for n in range(12)]
+    message = trace.report(61001, {50: "R", 51: "R"}, 1.0)
+    assert "50 R ppid 1 first seen round 2 SIGKILL not pending" in message
+    assert "51 R ppid 1 first seen round 9 SIGKILL not pending" in message
+    assert "last scans (live/born): 4/0 5/0 6/0 7/0 8/0 9/0 10/0 11/0;" in message
+    capped = trace.report(61001, dict.fromkeys(range(1000, 1020), "R"), 1.0)
+    assert capped.count("(gone)") == 12 and "1011 (gone)" in capped and "1012" not in capped
+
+
+def test_a_scan_of_the_trace_records_the_round_the_count_and_what_is_new(
+    monkeypatch: pytest.MonkeyPatch, clock: Clock
+) -> None:
+    clock.step = 0.25
+    asked = script_pids(monkeypatch, [5, 6], [5, 7])
+    trace = sandbox._ReapTrace()
+    assert trace.scan(61001) == [5, 6]
+    trace.rounds = 2
+    assert trace.scan(61001) == [5, 7]
+    assert asked == [61001, 61001]
+    assert trace.first_seen == {5: 0, 6: 0, 7: 2}
+    assert trace.scans == [(0, 2, 0, 0.25), (2, 2, 1, 0.25)]
+
+
+def test_the_slots_live_processes_leave_out_the_dead(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[int] = []
+    table = {30: ("S", "1"), 10: ("R", "1"), 20: ("Z", "1"), 25: ("X", "1"), 5: ("D", "1")}
+
+    def scan(uid: int) -> dict[int, tuple[str, str]]:
+        asked.append(uid)
+        return table
+
+    monkeypatch.setattr(sandbox, "_scan", scan)
+    assert sandbox._slot_states(61001) == {30: "S", 10: "R", 5: "D"}
+    assert sandbox._live_pids(61002) == [5, 10, 30]
+    assert asked == [61001, 61002]
+
+
+def test_collecting_waits_only_for_the_slots_zombie_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[int] = []
+    me = str(os.getpid())
+    table = {10: ("Z", me), 11: ("Z", "1"), 12: ("S", me), 13: ("X", me), 14: ("Z", me)}
+
+    def scan(uid: int) -> dict[int, tuple[str, str]]:
+        asked.append(uid)
+        return table
+
+    monkeypatch.setattr(sandbox, "_scan", scan)
+    waited: list[tuple[int, int]] = []
+
+    def waitpid(pid: int, options: int) -> tuple[int, int]:
+        waited.append((pid, options))
+        raise ChildProcessError
+
+    monkeypatch.setattr(os, "waitpid", waitpid)
+    sandbox._collect(61001)
+    assert asked == [61001] and waited == [(10, os.WNOHANG), (14, os.WNOHANG)]
+
+
+def test_signalling_goes_on_past_a_process_that_is_already_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[tuple[int, int]] = []
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        if pid == 2:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", kill)
+    sandbox._signal_all(iter([1, 2, 3]), signal.SIGCONT)
+    assert sent == [(1, signal.SIGCONT), (2, signal.SIGCONT), (3, signal.SIGCONT)]
+
+
+@pytest.mark.parametrize("kill_fails", [False, True])
+def test_a_reap_collects_the_zombies_even_when_the_kill_fails(
+    monkeypatch: pytest.MonkeyPatch, kill_fails: bool
+) -> None:
+    calls: list[tuple[str, Any]] = []
+
+    def kill_all(identity: Identity) -> None:
+        calls.append(("kill", identity))
+        if kill_fails:
+            raise SandboxError("left")
+
+    monkeypatch.setattr(sandbox, "_kill_all", kill_all)
+    monkeypatch.setattr(sandbox, "_collect", lambda uid: calls.append(("collect", uid)))
+    if kill_fails:
+        with pytest.raises(SandboxError, match="left"):
+            sandbox._reap(SLOT)
+    else:
+        sandbox._reap(SLOT)
+    assert calls == [("kill", SLOT), ("collect", SLOT.uid)]
+
+
+@pytest.mark.parametrize(
+    ("scans", "rounds"), [([[]], 0), ([[10], []], 1)], ids=["nothing alive", "dies at once"]
+)
+def test_a_kill_round_stops_the_slot_and_ends_as_soon_as_it_is_empty(
+    monkeypatch: pytest.MonkeyPatch, clock: Clock, scans: list[list[int]], rounds: int
+) -> None:
+    asked = script_pids(monkeypatch, *scans)
+    sent = record_signals(monkeypatch)
+    sandbox._kill_all(SLOT)
+    assert sent == [([10], signal.SIGSTOP), ([10], signal.SIGKILL)] * rounds
+    assert clock.sleeps == [sandbox._REAP_PAUSE_S] * rounds
+    assert asked == [SLOT.uid] * (rounds + 1)
+
+
+@pytest.fixture
+def short_reap(monkeypatch: pytest.MonkeyPatch, clock: Clock) -> Clock:
+    clock.now = 100.0
+    monkeypatch.setattr(sandbox, "_REAP_ROUNDS", 3)
+    monkeypatch.setattr(sandbox, "_REAP_PAUSE_S", 1.0)
+    monkeypatch.setattr(sandbox, "_DYING_GRACE_S", 5.0)
+    monkeypatch.setattr(sandbox, "_RECHECK_S", 7.0)
+    return clock
+
+
+@pytest.mark.parametrize(
+    ("budget", "rounds"), [(2.0, 7), (100.0, 8)], ids=["time budget spent", "round limit hit"]
+)
+def test_a_slot_that_never_empties_is_rechecked_and_reported(
+    monkeypatch: pytest.MonkeyPatch, short_reap: Clock, budget: float, rounds: int
+) -> None:
+    monkeypatch.setattr(sandbox, "_REAP_BUDGET_S", budget)
+    asked = script_pids(monkeypatch, [10])
+    sent = record_signals(monkeypatch)
+    rechecks: list[tuple[int, float, Any]] = []
+
+    def recheck(uid: int, settle_s: float, trace: Any) -> dict[int, str]:
+        rechecks.append((uid, settle_s, trace))
+        return {10: "R"}
+
+    monkeypatch.setattr(sandbox, "_recheck", recheck)
+    with pytest.raises(SandboxError) as caught:
+        sandbox._kill_all(SLOT)
+    stop_and_kill = [([10], signal.SIGSTOP), ([10], signal.SIGKILL)]
+    assert sent == [*stop_and_kill * 3, *[([10], signal.SIGKILL)] * 5]
+    assert short_reap.sleeps == [1.0] * rounds
+    assert set(asked) == {SLOT.uid}
+    assert [(uid, settle) for uid, settle, _ in rechecks] == [(SLOT.uid, 7.0)]
+    assert isinstance(rechecks[0][2], sandbox._ReapTrace)
+    assert str(caught.value).startswith(
+        f"processes of sandbox uid {SLOT.uid} survived the kill: 1 left after {rounds} rounds "
+        f"in {rounds}.0 s; 0 born after the first scan; scans "
+    )
+
+
+@pytest.mark.parametrize("traced", [True, False])
+def test_the_recheck_keeps_killing_until_the_settle_time_and_returns_what_is_left(
+    monkeypatch: pytest.MonkeyPatch, clock: Clock, traced: bool
+) -> None:
+    monkeypatch.setattr(sandbox, "_REAP_PAUSE_S", 1.0)
+    asked = script_pids(monkeypatch, [5])
+    sent = record_signals(monkeypatch)
+    states: list[int] = []
+
+    def slot_states(uid: int) -> dict[int, str]:
+        states.append(uid)
+        return {5: "R"}
+
+    monkeypatch.setattr(sandbox, "_slot_states", slot_states)
+    trace = sandbox._ReapTrace() if traced else None
+    assert sandbox._recheck(61001, 3.0, trace) == {5: "R"}
+    assert sent == [([5], signal.SIGKILL)] * 3 and clock.sleeps == [1.0] * 3
+    assert asked == [61001] * 3 and states == [61001]
+    assert len(trace.scans) == 3 if trace else True
+
+
+@pytest.mark.parametrize("identity", [SLOT, None])
+def test_only_a_sandbox_with_an_identity_reaps_its_slot(
+    monkeypatch: pytest.MonkeyPatch, identity: Identity | None
+) -> None:
+    reaped: list[Identity] = []
+    monkeypatch.setattr(sandbox, "_reap", reaped.append)
+    Sandbox(identity, 20, 100, {})._reap_slot()
+    assert reaped == ([identity] if identity else [])
+
+
+def test_the_sandbox_lock_down_closes_the_runner_dirs_it_is_given(tmp_path: Path) -> None:
+    git = make_repo(tmp_path / "repo", {"app.py": "x = 1\n"})
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    extra.chmod(0o755)
+    done = Sandbox(None, 20, 100, {}).lock_down(tmp_path / "repo", git, {}, [extra])
+    assert f"closed {extra} to other users" in done
+    assert stat.S_IMODE(extra.stat().st_mode) == 0o750
+
+
+def test_a_new_home_is_born_private_and_handed_over(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chowns: list[tuple[str, int, int, bool, bool]],
+) -> None:
+    mkdirs = spy(monkeypatch, Path, "mkdir")
+    path = Sandbox(SLOT, 20, 100, {}).new_home(tmp_path, "h")
+    assert [kwargs["mode"] for _, kwargs in mkdirs] == [0o700, 0o700]
+    assert stat.S_IMODE((path / "tmp").stat().st_mode) == 0o700
+    assert chowns[0] == (str(path), SLOT.uid, SLOT.gid, False, False)
+
+
+def test_hand_over_gives_the_tree_to_the_slot_except_the_kept_top_level_names(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chowns: list[tuple[str, int, int, bool, bool]],
+) -> None:
+    tree = tmp_path / "tree"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "keepdir").mkdir()
+    for name in ("a.txt", "keep.txt", "keepdir/inner.txt", "sub/deep.txt", "sub/keepdir"):
+        (tree / name).write_text("x")
+    tree.chmod(0o755)
+    walks = spy(monkeypatch, os, "fwalk")
+    stats = spy(monkeypatch, os, "stat")
+    Sandbox(SLOT, 20, 100, {}).hand_over(tree, keep_root=("keepdir", "keep.txt"))
+    handed = [(name, SLOT.uid, SLOT.gid, True, False) for name in ("a.txt", "sub", "deep.txt")]
+    handed.append(("keepdir", SLOT.uid, SLOT.gid, True, False))
+    assert sorted(chowns) == sorted([(str(tree), SLOT.uid, SLOT.gid, False, False), *handed])
+    assert walks == [((tree,), {"follow_symlinks": False})]
+    names = {"a.txt", "sub", "deep.txt", "keepdir"}
+    looked_at = [kw["follow_symlinks"] for a, kw in stats if "dir_fd" in kw and a[0] in names]
+    assert looked_at and set(looked_at) == {False}
+    assert stat.S_IMODE(tree.stat().st_mode) == 0o700
+
+
+def test_hand_over_skips_what_the_slot_already_owns_and_goes_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chowns: list[tuple[str, int, int, bool, bool]],
+) -> None:
+    tree = tmp_path / "tree"
+    (tree / "owned").mkdir(parents=True)
+    (tree / "later").write_text("x")
+    real_stat = os.stat
+
+    def stat_owned(path: Any, **kwargs: Any) -> os.stat_result:
+        result = real_stat(path, **kwargs)
+        if path == "owned" and "dir_fd" in kwargs:
+            return os.stat_result((*tuple(result)[:4], SLOT.uid, SLOT.gid, *tuple(result)[6:]))
+        return result
+
+    monkeypatch.setattr(os, "stat", stat_owned)
+    Sandbox(SLOT, 20, 100, {}).hand_over(tree)
+    assert [name for name, *_ in chowns] == [str(tree), "later"]
+
+
+@pytest.mark.usefixtures("chowns")
+def test_hand_over_refuses_a_hard_link(tmp_path: Path) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "one").write_text("x")
+    os.link(tree / "one", tree / "two")
+    with pytest.raises(SandboxError) as caught:
+        Sandbox(SLOT, 20, 100, {}).hand_over(tree)
+    assert re.fullmatch(
+        f"refusing to hand over a hard link: {re.escape(str(tree))}/(one|two)", str(caught.value)
+    )
+
+
+def test_hand_over_refuses_a_symlinked_tree_and_leaves_its_target_alone(
+    tmp_path: Path, chowns: list[tuple[str, int, int, bool, bool]]
+) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    target.chmod(0o755)
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    with pytest.raises(SandboxError) as caught:
+        Sandbox(SLOT, 20, 100, {}).hand_over(link)
+    assert str(caught.value) == f"refusing to hand over a symlink: {link}"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755 and not chowns
+
+
+def test_hand_over_judges_a_symlink_by_itself_not_by_its_target(
+    tmp_path: Path, chowns: list[tuple[str, int, int, bool, bool]]
+) -> None:
+    outside = tmp_path / "outside"
+    outside.write_text("x")
+    os.link(outside, tmp_path / "outside-twin")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "link").symlink_to(outside)
+    Sandbox(SLOT, 20, 100, {}).hand_over(tree)
+    assert chowns[-1] == ("link", SLOT.uid, SLOT.gid, True, False)
+
+
+def test_restoring_the_owner_moves_every_entry_that_is_not_theirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chowns: list[tuple[str, int, int, bool, bool]],
+) -> None:
+    top = tmp_path / "top"
+    (top / "sub").mkdir(parents=True)
+    (top / "a").write_text("x")
+    (top / "sub" / "b").write_text("x")
+    (top / "link").symlink_to("/etc/passwd")
+    walks = spy(monkeypatch, os, "fwalk")
+    stats = spy(monkeypatch, os, "stat")
+    moved = sandbox.restore_owner(top, SLOT.uid, SLOT.gid)
+    assert sorted(moved) == sorted(
+        [str(top), f"{top}/a", f"{top}/sub", f"{top}/link", f"{top}/sub/b"]
+    )
+    assert sorted(chowns) == sorted(
+        [(str(top), SLOT.uid, SLOT.gid, False, False)]
+        + [(name, SLOT.uid, SLOT.gid, True, False) for name in ("a", "sub", "link", "b")]
+    )
+    assert walks == [((top,), {"follow_symlinks": False})]
+    looked_at = [kw["follow_symlinks"] for a, kw in stats if "dir_fd" in kw and a[0] in {"a", "b"}]
+    assert looked_at and set(looked_at) == {False}
+
+
+def test_restoring_the_owner_judges_a_symlink_by_itself_not_by_its_target(
+    tmp_path: Path, chowns: list[tuple[str, int, int, bool, bool]]
+) -> None:
+    top = tmp_path / "top"
+    top.mkdir()
+    (top / "link").symlink_to("/etc/passwd")
+    assert sandbox.restore_owner(top, os.getuid(), os.getgid()) == [] and not chowns
+
+
+def test_closing_a_directory_opens_it_without_following_and_names_why_it_could_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opens = spy(monkeypatch, os, "open")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    folder.chmod(0o755)
+    assert sandbox._close_dir(folder) == f"closed {folder} to other users"
+    flags = next(args[1] for args, _ in opens if args[0] == folder)
+    assert flags == os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    plain = tmp_path / "plain"
+    plain.write_text("x")
+    plain.chmod(0o644)
+    assert sandbox._close_dir(plain) == f"skipped {plain}: NotADirectoryError"
+    assert stat.S_IMODE(plain.stat().st_mode) == 0o644
+
+
+def test_locking_a_file_opens_it_without_following_or_blocking_and_names_why_it_could_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opens = spy(monkeypatch, os, "open")
+    plain = tmp_path / "plain"
+    plain.write_text("x")
+    assert sandbox._lock_file(plain) == f"locked {plain}"
+    flags = next(args[1] for args, _ in opens if args[0] == plain)
+    assert flags == os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    inside = plain / "inside"
+    assert sandbox._lock_file(inside) == f"skipped {inside}: NotADirectoryError"
+
+
+def collect(data: bytes, max_bytes: int, code: int | None = 0, max_file: int = 2048) -> RunResult:
+    sb = Sandbox(None, 20, max_bytes, {}, max_file_bytes=max_file)
+    return sb._collect(["a", "b"], code, False, io.BytesIO(data), "lbl", 100.0)
+
+
+@pytest.mark.parametrize(
+    ("data", "max_bytes", "text", "cut"),
+    [
+        (b"hello world", 5, "world", "lbl: output cut to the last 5 bytes of 11 bytes"),
+        ("éé".encode(), 3, "é", "lbl: output cut to the last 3 bytes of 4 bytes"),
+        ("€€€".encode(), 7, "€€", "lbl: output cut to the last 7 bytes of 9 bytes"),
+        (
+            b"zz" + b"\x80" * 4 + b"abc",
+            7,
+            "\ufffd" * 4 + "abc",
+            "lbl: output cut to the last 7 bytes of 9 bytes",
+        ),
+        ("x😀".encode(), 3, "\ufffd" * 3, "lbl: output cut to the last 3 bytes of 5 bytes"),
+    ],
+)
+def test_collected_output_is_cut_at_a_character_boundary_and_says_so(
+    data: bytes, max_bytes: int, text: str, cut: str | None
+) -> None:
+    result = collect(data, max_bytes)
+    assert (result.output, result.truncation) == (text, cut)
+
+
+def test_a_collected_result_carries_the_command_and_the_rounded_duration(clock: Clock) -> None:
+    clock.now = 102.3456
+    assert collect(b"out", 100, 7) == RunResult(("a", "b"), 7, "out", False, None, 2.346)
+
+
+def test_a_command_that_cannot_be_spawned_is_a_127_result_without_a_duration(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing"
+    res = box(tmp_path).run(["echo", "hi"], missing, home(tmp_path), "setup")
+    message = f"FileNotFoundError: [Errno 2] No such file or directory: {missing!r}"
+    assert res == RunResult(("echo", "hi"), 127, message, False, None, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("identity", "ids"),
+    [(Identity(61003, 61004), {"user": 61003, "group": 61004, "extra_groups": []}), (None, {})],
+)
+def test_a_command_is_spawned_with_exactly_the_sandbox_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    identity: Identity | None,
+    ids: dict[str, Any],
+) -> None:
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    sb = ready(Sandbox(identity, 20, 100, {"CI": "1"}, max_file_bytes=7, max_procs=3), tmp_path)
+    sb.use_tools(["/opt/a", "/opt/b"])
+    out = io.BytesIO()
+    spawned = object()
+    popens = spy(monkeypatch, subprocess, "Popen", replace=lambda *_, **__: spawned)
+    assert sb._spawn(["echo", "hi"], tmp_path, tmp_path / "h", out) is spawned
+    env = {
+        "PATH": "/opt/a:/opt/b:/usr/bin:/bin",
+        "HOME": str(tmp_path / "h"),
+        "LANG": "C.UTF-8",
+        "TMPDIR": str(tmp_path / "h" / "tmp"),
+        "CI": "1",
+    }
+    argv = [PY, "-I", "-m", "specster.sandbox_exec", "7", "3", "--", "echo", "hi"]
+    assert popens == [
+        (
+            (argv,),
+            {
+                "cwd": tmp_path,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": out,
+                "stderr": subprocess.STDOUT,
+                "start_new_session": True,
+                "close_fds": True,
+                **ids,
+            },
+        )
+    ]
+
+
+def test_a_command_without_a_path_in_the_environment_gets_the_default_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sb = box(tmp_path)
+    monkeypatch.delenv("PATH")
+    popens = spy(monkeypatch, subprocess, "Popen", replace=lambda *_, **__: None)
+    sb._spawn(["echo"], tmp_path, tmp_path, io.BytesIO())
+    assert popens[0][1]["env"]["PATH"] == os.defpath
+
+
+def test_the_unlocked_sandbox_refuses_with_the_reason(tmp_path: Path) -> None:
+    with pytest.raises(SandboxError) as caught:
+        Sandbox(None, 20, 100, {})._spawn(["x"], tmp_path, tmp_path, io.BytesIO())
+    assert str(caught.value) == "refusing to run a test command before lock_down of the workspace"
+
+
+@pytest.mark.parametrize(
+    ("timeout_s", "left", "waited"), [(60, 0.0, 1.0), (60, 7.5, 7.5), (5, 100.0, 5)]
+)
+def test_the_build_clock_shortens_a_run_to_at_least_a_second(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: int, left: float, waited: float
+) -> None:
+    timeouts: list[float | None] = []
+    real_wait = subprocess.Popen.wait
+
+    def wait(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        timeouts.append(timeout)
+        return real_wait(self, timeout)
+
+    sb = ready(Sandbox(None, timeout_s, 100, {}, time_left=lambda: left), tmp_path)
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    res = sb.run([PY, "-c", "pass"], tmp_path, home(tmp_path), "tests")
+    assert timeouts[0] == waited and res.timed_out is False and res.exit_code == 0
+
+
+@pytest.mark.parametrize("reap", [None, True, False])
+def test_a_run_reaps_the_slot_unless_told_not_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reap: bool | None
+) -> None:
+    reaped: list[Sandbox] = []
+    monkeypatch.setattr(Sandbox, "_reap_slot", lambda self: reaped.append(self))
+    extra = {} if reap is None else {"reap": reap}
+    box(tmp_path).run([PY, "-c", "pass"], tmp_path, home(tmp_path), "tests", **extra)
+    assert len(reaped) == (0 if reap is False else 1)
+
+
+@pytest.mark.parametrize("error", [ProcessLookupError, PermissionError])
+def test_a_run_and_a_server_stop_survive_a_group_that_cannot_be_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    def killpg(*_: object) -> None:
+        raise error
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    sb = box(tmp_path)
+    assert sb.run([PY, "-c", "pass"], tmp_path, home(tmp_path), "tests").ok
+    assert sb.start([PY, "-c", "pass"], tmp_path, home(tmp_path), "serve").stop().ok

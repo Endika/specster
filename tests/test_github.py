@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -6,7 +7,16 @@ import httpx
 import pytest
 
 from specster import github
-from specster.github import GitHubError, GitHubRest
+from specster.github import (
+    Comment,
+    GitHubError,
+    GitHubRest,
+    Issue,
+    PullFile,
+    PullInfo,
+    PullRequest,
+    ReviewComment,
+)
 
 
 class FakeGitHubServer:
@@ -202,8 +212,21 @@ def viewer_client(response: httpx.Response) -> GitHubRest:
 def test_own_login_reads_the_viewer_and_names_a_bot_like_its_comments() -> None:
     bot = {"data": {"viewer": {"login": "specster-endika", "__typename": "Bot"}}}
     user = {"data": {"viewer": {"login": "endika", "__typename": "User"}}}
+    spelled = {"data": {"viewer": {"login": "specster-endika[bot]", "__typename": "Bot"}}}
     assert viewer_client(httpx.Response(200, json=bot)).own_login() == "specster-endika[bot]"
+    assert viewer_client(httpx.Response(200, json=spelled)).own_login() == "specster-endika[bot]"
     assert viewer_client(httpx.Response(200, json=user)).own_login() == "endika"
+
+
+def test_own_login_asks_graphql_for_the_viewer_login_and_type() -> None:
+    sent: list[object] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"data": {"viewer": {"login": "a"}}})
+
+    GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle)).own_login()
+    assert sent == [{"query": "query { viewer { login __typename } }"}]
 
 
 def test_own_login_is_none_when_the_token_cannot_say() -> None:
@@ -260,26 +283,41 @@ def test_a_blocking_rule_on_a_later_page_is_found() -> None:
 
 
 def test_rules_that_never_stop_paging_are_an_error_not_a_pass() -> None:
-    with pytest.raises(GitHubError, match="more than"):
+    with pytest.raises(GitHubError) as e:
         client(FakeGitHubServer()).branch_ruleset_blocks_pushes("ruled/endless")
+    assert str(e.value) == "rules of ruled/endless: more than 10 pages"
 
 
 def test_unreadable_or_malformed_rules_are_errors() -> None:
     gh = client(FakeGitHubServer())
     with pytest.raises(httpx.HTTPStatusError):
         gh.branch_ruleset_blocks_pushes("secret")
-    with pytest.raises(GitHubError):
+    with pytest.raises(GitHubError) as e:
         gh.branch_ruleset_blocks_pushes("ruled/odd")
+    assert str(e.value) == "rules of ruled/odd: unexpected response"
 
 
 def test_create_pull_returns_its_url_and_explains_a_refusal() -> None:
     server = FakeGitHubServer()
     gh = client(server)
     pr = gh.create_pull("CSV", "Closes #7", "specster/issue-7", "trunk")
-    assert pr.url.endswith("/pull/12") and server.pulls[0]["maintainer_can_modify"] is False
+    assert pr == PullRequest(12, "https://github.com/o/r/pull/12")
+    assert server.pulls == [
+        {
+            "title": "CSV",
+            "body": "Closes #7",
+            "head": "specster/issue-7",
+            "base": "trunk",
+            "maintainer_can_modify": False,
+        }
+    ]
     server.pull_refused.add("specster/issue-8")
-    with pytest.raises(GitHubError, match="HTTP 403: GitHub Actions is not permitted") as e:
+    with pytest.raises(GitHubError) as e:
         gh.create_pull("CSV", "b", "specster/issue-8", "trunk")
+    assert str(e.value) == (
+        "create pull request: HTTP 403: "
+        "GitHub Actions is not permitted to create or approve pull requests."
+    )
     assert e.value.status == 403
 
 
@@ -317,8 +355,9 @@ def test_a_refused_pull_update_raises() -> None:
         "tok",
         transport=httpx.MockTransport(lambda _: httpx.Response(502, json={"message": "Bad"})),
     )
-    with pytest.raises(GitHubError, match="update pull request: HTTP 502: Bad") as e:
+    with pytest.raises(GitHubError) as e:
         gh.update_pull(5, "b")
+    assert str(e.value) == "update pull request: HTTP 502: Bad"
     assert e.value.status == 502
 
 
@@ -327,8 +366,9 @@ def test_a_pull_update_that_never_reaches_github_raises() -> None:
         raise httpx.ConnectError("connection reset", request=request)
 
     gh = GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle))
-    with pytest.raises(GitHubError, match="update pull request: ConnectError: connection reset"):
+    with pytest.raises(GitHubError) as e:
         gh.update_pull(5, "b")
+    assert str(e.value) == "update pull request: ConnectError: connection reset"
 
 
 def _pull_json() -> dict[str, object]:
@@ -391,28 +431,28 @@ def _files_client(pages: list[list[dict[str, object]]]) -> GitHubRest:
 def test_pull_files_follows_pages_and_keeps_binary_files_without_a_patch() -> None:
     result = _files_client([[_file(1)], [_file(2, None)]]).pull_files(9)
     assert [(f.path, f.patch) for f in result.files] == [("f1.py", "+x"), ("f2.py", "")]
-    assert not result.truncated
+    assert result.truncated is False
 
 
 def test_pull_files_stops_at_the_file_cap_and_says_so() -> None:
     pages = [[_file(i) for i in range(100)] for _ in range(4)]
     result = _files_client(pages).pull_files(9)
     assert len(result.files) == github.MAX_PULL_FILES
-    assert result.truncated
+    assert result.truncated is True
 
 
 def test_pull_files_exactly_at_the_file_cap_is_not_truncated() -> None:
     pages = [[_file(i) for i in range(100)] for _ in range(3)]
     result = _files_client(pages).pull_files(9)
     assert len(result.files) == github.MAX_PULL_FILES
-    assert not result.truncated
+    assert result.truncated is False
 
 
 def test_pull_files_stops_before_the_file_that_overflows_the_patch_budget() -> None:
     big = "+" * (github.MAX_PULL_PATCH_CHARS // 2 + 1)
     result = _files_client([[_file(1, big), _file(2, big), _file(3)]]).pull_files(9)
     assert [f.path for f in result.files] == ["f1.py"]
-    assert result.truncated
+    assert result.truncated is True
 
 
 def _thread(i: int, resolved: bool = False, total: int = 1) -> dict[str, object]:
@@ -442,9 +482,10 @@ def _threads_client(
     pages: list[list[dict[str, object]]], seen: list[object] | None = None
 ) -> GitHubRest:
     def handle(request: httpx.Request) -> httpx.Response:
-        variables = json.loads(request.content)["variables"]
+        body = json.loads(request.content)
+        variables = body["variables"]
         if seen is not None:
-            seen.append(variables["c"])
+            seen.append(body)
         index = 0 if variables["c"] is None else int(variables["c"])
         more = index + 1 < len(pages)
         page = {
@@ -458,60 +499,152 @@ def _threads_client(
     return GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle))
 
 
+THREADS_QUERY = (
+    "query($o:String!,$r:String!,$n:Int!,$c:String)"
+    "{repository(owner:$o,name:$r){pullRequest(number:$n){"
+    "reviewThreads(first:100,after:$c)"
+    "{pageInfo{hasNextPage endCursor} nodes{isResolved "
+    "comments(first:100)"
+    "{totalCount nodes{databaseId author{__typename login} authorAssociation body path "
+    "line originalLine diffHunk createdAt lastEditedAt}}}}}}}"
+)
+
+REVIEWS_QUERY = (
+    "query($o:String!,$r:String!,$n:Int!,$c:String)"
+    "{repository(owner:$o,name:$r){pullRequest(number:$n){"
+    "reviews(first:100,after:$c)"
+    "{pageInfo{hasNextPage endCursor} nodes{databaseId author{__typename login} "
+    "authorAssociation state body submittedAt lastEditedAt}}}}}"
+)
+
+
 def test_review_threads_follow_the_cursor_and_map_every_field() -> None:
     seen: list[object] = []
     threads = _threads_client([[_thread(1)], [_thread(2, resolved=True)]], seen).review_threads(9)
-    assert seen == [None, "1"]
+    assert seen == [
+        {
+            "query": THREADS_QUERY,
+            "variables": {"o": "o", "r": "r", "n": 9, "c": cursor},
+        }
+        for cursor in (None, "1")
+    ]
     assert [t.is_resolved for t in threads] == [False, True]
-    first = threads[0].comments[0]
-    assert (first.id, first.author, first.association, first.path) == (1, "rev", "MEMBER", "a.py")
-    assert (first.line, first.original_line, first.diff_hunk) == (None, 4, "@@")
-    assert first.edited_at == datetime(2026, 1, 2, 9, tzinfo=UTC)
+    assert threads[0].comments == (
+        ReviewComment(
+            id=1,
+            author="rev",
+            association="MEMBER",
+            body="b1",
+            path="a.py",
+            line=None,
+            original_line=4,
+            diff_hunk="@@",
+            created_at=datetime(2026, 1, 1, 9, tzinfo=UTC),
+            edited_at=datetime(2026, 1, 2, 9, tzinfo=UTC),
+        ),
+    )
     assert threads[1].comments[0].author == "ghost"
     assert threads[1].comments[0].edited_at is None
 
 
+def test_a_review_comment_keeps_its_line_and_defaults_what_github_omits() -> None:
+    thread = _thread(3)
+    bare = {
+        "databaseId": 8,
+        "author": {"login": "rev"},
+        "body": None,
+        "path": None,
+        "line": 12,
+        "diffHunk": None,
+        "createdAt": "2026-01-01T09:00:00Z",
+    }
+    thread["comments"]["nodes"] = [bare]  # type: ignore[index]
+    (comment,) = _threads_client([[thread]]).review_threads(9)[0].comments
+    assert comment == ReviewComment(
+        id=8,
+        author="rev",
+        association="NONE",
+        body="",
+        path="",
+        line=12,
+        original_line=None,
+        diff_hunk="",
+        created_at=datetime(2026, 1, 1, 9, tzinfo=UTC),
+        edited_at=None,
+    )
+
+
+def test_review_threads_accept_a_thread_with_exactly_the_comment_bound() -> None:
+    full = _thread(1, total=github.COMMENTS_PER_THREAD)
+    assert len(_threads_client([[full]]).review_threads(9)) == 1
+
+
 def test_review_threads_refuse_to_drop_threads_past_the_page_bound() -> None:
     endless = [[_thread(1)]] * (github.MAX_THREAD_PAGES + 1)
-    with pytest.raises(GitHubError, match="more than"):
+    with pytest.raises(GitHubError) as e:
         _threads_client(endless).review_threads(9)
+    assert str(e.value) == "review threads: more than 1000 threads"
 
 
 def test_review_threads_refuse_to_drop_comments_past_the_per_thread_bound() -> None:
     too_many = _thread(1, total=github.COMMENTS_PER_THREAD + 1)
-    with pytest.raises(GitHubError, match="more than"):
+    with pytest.raises(GitHubError) as e:
         _threads_client([[too_many]]).review_threads(9)
+    assert str(e.value) == "review threads: a thread has more than 100 comments"
 
 
-def test_review_threads_surface_graphql_errors() -> None:
-    gh = GitHubRest(
-        "o/r",
-        "tok",
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json={"errors": [{"message": "Could not resolve"}]})
-        ),
+def _graphql_client(payload: dict[str, Any]) -> GitHubRest:
+    return GitHubRest(
+        "o/r", "tok", transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
     )
-    with pytest.raises(GitHubError, match="Could not resolve"):
-        gh.review_threads(9)
 
 
-def test_review_threads_of_an_unknown_pull_request_raise_a_github_error() -> None:
-    gh = GitHubRest(
-        "o/r",
-        "tok",
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(200, json={"data": {"repository": {"pullRequest": None}}})
-        ),
-    )
-    with pytest.raises(GitHubError, match="no pull request #9"):
-        gh.review_threads(9)
+@pytest.mark.parametrize(
+    ("method", "what"), [("review_threads", "review threads"), ("reviews", "reviews")]
+)
+@pytest.mark.parametrize(
+    ("errors", "message"),
+    [
+        ([{"message": "Could not resolve"}, {"message": "later"}], "Could not resolve"),
+        ([{}], ""),
+    ],
+)
+def test_graphql_errors_are_surfaced_with_their_first_message(
+    method: str, what: str, errors: list[dict[str, str]], message: str
+) -> None:
+    gh = _graphql_client({"errors": errors})
+    with pytest.raises(GitHubError) as e:
+        getattr(gh, method)(9)
+    assert str(e.value) == f"{what}: {message}"
+    assert e.value.status is None
+
+
+@pytest.mark.parametrize(
+    ("method", "what"), [("review_threads", "review threads"), ("reviews", "reviews")]
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": {"repository": {"pullRequest": None}}},
+        {"data": {"repository": None}},
+        {"data": None},
+        {},
+    ],
+)
+def test_an_unknown_pull_request_raises_a_not_found_github_error(
+    method: str, what: str, payload: dict[str, Any]
+) -> None:
+    with pytest.raises(GitHubError) as e:
+        getattr(_graphql_client(payload), method)(9)
+    assert str(e.value) == f"{what}: no pull request #9"
+    assert e.value.status == 404
 
 
 def _reviews_client(pages: list[list[dict[str, Any]]], seen: list[object]) -> GitHubRest:
     def handle(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/graphql"
-        variables = json.loads(request.content)["variables"]
-        seen.append(variables["c"])
+        body = json.loads(request.content)
+        seen.append(body)
         index = len(seen) - 1
         more = index + 1 < len(pages)
         page = {
@@ -542,11 +675,21 @@ def test_reviews_follow_the_cursor_and_say_when_their_text_was_edited() -> None:
     }
     pending = {**review, "databaseId": 6, "author": None, "state": "PENDING", "submittedAt": None}
     seen: list[object] = []
-    reviews = _reviews_client([[review], [{**pending, "lastEditedAt": None}]], seen).reviews(9)
-    assert seen == [None, "1"]
+    bare = {"databaseId": 7, "author": {"login": "rev"}, "state": "APPROVED", "body": "ok"}
+    reviews = _reviews_client([[review], [{**pending, "lastEditedAt": None}, bare]], seen).reviews(
+        9
+    )
+    assert seen == [
+        {
+            "query": REVIEWS_QUERY,
+            "variables": {"o": "o", "r": "r", "n": 9, "c": cursor},
+        }
+        for cursor in (None, "1")
+    ]
     assert [(r.id, r.author, r.association, r.state, r.body) for r in reviews] == [
         (5, "rev", "OWNER", "CHANGES_REQUESTED", ""),
         (6, "ghost", "OWNER", "PENDING", ""),
+        (7, "rev", "NONE", "APPROVED", "ok"),
     ]
     assert reviews[0].submitted_at == datetime(2026, 1, 1, 9, tzinfo=UTC)
     assert reviews[0].edited_at == datetime(2026, 1, 2, 9, tzinfo=UTC)
@@ -555,8 +698,9 @@ def test_reviews_follow_the_cursor_and_say_when_their_text_was_edited() -> None:
 
 def test_reviews_refuse_to_drop_reviews_past_the_page_bound() -> None:
     endless: list[list[dict[str, Any]]] = [[]] * (github.MAX_THREAD_PAGES + 1)
-    with pytest.raises(GitHubError, match="more than"):
+    with pytest.raises(GitHubError) as e:
         _reviews_client(endless, []).reviews(9)
+    assert str(e.value) == "reviews: more than 1000 reviews"
 
 
 def test_a_reply_posts_to_the_comment_and_a_refusal_raises() -> None:
@@ -571,9 +715,20 @@ def test_a_reply_posts_to_the_comment_and_a_refusal_raises() -> None:
     gh = GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle))
     gh.reply_to_review_comment(9, 5, "done")
     assert sent == [("/repos/o/r/pulls/9/comments/5/replies", {"body": "done"})]
-    with pytest.raises(GitHubError, match="HTTP 404") as raised:
+    with pytest.raises(GitHubError) as raised:
         gh.reply_to_review_comment(9, 99, "x")
+    assert str(raised.value) == "reply to review comment: HTTP 404: Not Found"
     assert raised.value.status == 404
+
+
+def test_a_reply_that_never_reaches_github_raises() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection reset", request=request)
+
+    gh = GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle))
+    with pytest.raises(GitHubError) as raised:
+        gh.reply_to_review_comment(9, 5, "x")
+    assert str(raised.value) == "reply to review comment: ConnectError: connection reset"
 
 
 def test_a_pull_label_time_comes_from_the_same_issue_events() -> None:
@@ -585,10 +740,15 @@ def test_a_graphql_bot_login_is_spelled_as_rest_spells_it() -> None:
     nodes: Any = thread["comments"]
     app = {"__typename": "Bot", "login": "specster-endika"}
     person = {"__typename": "User", "login": "specster-endika"}
-    nodes["nodes"] = [nodes["nodes"][0] | {"author": a} for a in (app, person)]
-    nodes["totalCount"] = 2
+    spelled = {"__typename": "Bot", "login": "specster-endika[bot]"}
+    nodes["nodes"] = [nodes["nodes"][0] | {"author": a} for a in (app, person, spelled)]
+    nodes["totalCount"] = 3
     comments = _threads_client([[thread]]).review_threads(9)[0].comments
-    assert [c.author for c in comments] == ["specster-endika[bot]", "specster-endika"]
+    assert [c.author for c in comments] == [
+        "specster-endika[bot]",
+        "specster-endika",
+        "specster-endika[bot]",
+    ]
     review = {
         "databaseId": 5,
         "author": app,
@@ -599,3 +759,236 @@ def test_a_graphql_bot_login_is_spelled_as_rest_spells_it() -> None:
         "lastEditedAt": None,
     }
     assert _reviews_client([[review]], []).reviews(9)[0].author == "specster-endika[bot]"
+
+
+def recording_client(
+    respond: httpx.Response | Callable[[httpx.Request], httpx.Response], **kwargs: Any
+) -> tuple[GitHubRest, list[httpx.Request]]:
+    seen: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return respond(request) if callable(respond) else respond
+
+    gh = GitHubRest("o/r", "tok", transport=httpx.MockTransport(handle), **kwargs)
+    return gh, seen
+
+
+def test_requests_go_to_the_github_api_with_the_token_and_a_thirty_second_timeout() -> None:
+    gh, seen = recording_client(
+        httpx.Response(
+            200,
+            json={
+                "default_branch": "trunk",
+                "data": {"viewer": {"login": "a", "__typename": "User"}},
+            },
+        )
+    )
+    gh.default_branch()
+    gh.own_login()
+    assert [str(r.url) for r in seen] == [
+        "https://api.github.com/repos/o/r",
+        "https://api.github.com/graphql",
+    ]
+    assert seen[0].headers["Authorization"] == "Bearer tok"
+    assert seen[0].headers["Accept"] == "application/vnd.github+json"
+    assert seen[0].headers["X-GitHub-Api-Version"] == "2022-11-28"
+    assert seen[0].extensions["timeout"] == {"connect": 30, "read": 30, "write": 30, "pool": 30}
+
+
+def test_an_issue_is_read_field_by_field_and_defaults_what_github_omits() -> None:
+    full = {
+        "number": 7,
+        "title": "T",
+        "body": "text",
+        "user": {"login": "ana"},
+        "author_association": "OWNER",
+        "labels": [{"name": "a"}, {"name": "b"}],
+    }
+    bare = {"number": 8, "title": "U", "user": {"login": "bo"}}
+    assert recording_client(httpx.Response(200, json=full))[0].get_issue(7) == Issue(
+        7, "T", "text", "ana", "OWNER", ("a", "b")
+    )
+    assert recording_client(httpx.Response(200, json=bare))[0].get_issue(8) == Issue(
+        8, "U", "", "bo", "NONE", ()
+    )
+
+
+def test_comments_are_read_field_by_field_and_default_what_github_omits() -> None:
+    full = {
+        "id": 5,
+        "user": {"login": "bot-x", "type": "Bot"},
+        "author_association": "OWNER",
+        "body": "hi",
+        "created_at": "2026-01-01T09:00:00Z",
+        "updated_at": "2026-01-02T09:00:00Z",
+    }
+    bare = {
+        "id": 6,
+        "user": {"login": "u"},
+        "body": None,
+        "created_at": "2026-01-03T09:00:00Z",
+        "updated_at": "2026-01-03T09:00:00Z",
+    }
+    gh, _ = recording_client(httpx.Response(200, json=[full, bare]))
+    assert gh.list_comments(7) == [
+        Comment(
+            5,
+            "bot-x",
+            "Bot",
+            "OWNER",
+            "hi",
+            datetime(2026, 1, 1, 9, tzinfo=UTC),
+            datetime(2026, 1, 2, 9, tzinfo=UTC),
+        ),
+        Comment(
+            6,
+            "u",
+            "User",
+            "NONE",
+            "",
+            datetime(2026, 1, 3, 9, tzinfo=UTC),
+            datetime(2026, 1, 3, 9, tzinfo=UTC),
+        ),
+    ]
+
+
+def test_label_time_ignores_events_without_that_label_and_is_none_without_any() -> None:
+    events = [
+        {"event": "labeled", "created_at": "2026-01-01T10:00:00Z"},
+        {"event": "unlabeled", "label": {"name": "ai-spec"}, "created_at": "2026-01-02T10:00:00Z"},
+        {"event": "labeled", "label": {"name": "bug"}, "created_at": "2026-01-03T10:00:00Z"},
+    ]
+    gh, _ = recording_client(httpx.Response(200, json=events))
+    assert gh.label_applied_at(7, "ai-spec") is None
+
+
+def test_the_body_edit_time_is_asked_of_graphql_for_the_issue() -> None:
+    edited = {"data": {"repository": {"issue": {"lastEditedAt": "2026-01-02T09:00:00Z"}}}}
+    never = {"data": {"repository": {"issue": {"lastEditedAt": None}}}}
+    gh, seen = recording_client(httpx.Response(200, json=edited), graphql_url="https://g.test/q")
+    assert gh.body_edited_at(7) == datetime(2026, 1, 2, 9, tzinfo=UTC)
+    assert recording_client(httpx.Response(200, json=never))[0].body_edited_at(7) is None
+    assert str(seen[0].url) == "https://g.test/q"
+    assert seen[0].method == "POST"
+    assert json.loads(seen[0].content) == {
+        "query": (
+            "query($o:String!,$r:String!,$n:Int!)"
+            "{repository(owner:$o,name:$r){issue(number:$n){lastEditedAt}}}"
+        ),
+        "variables": {"o": "o", "r": "r", "n": 7},
+    }
+
+
+def test_the_repo_is_split_into_owner_and_name_at_the_first_slash_only() -> None:
+    gh = GitHubRest("a/b/c", "tok", transport=httpx.MockTransport(lambda _: httpx.Response(500)))
+    assert gh._owner_and_name() == ("a", "b/c")
+
+
+def test_label_names_and_logins_are_encoded_as_one_path_segment() -> None:
+    gh, seen = recording_client(
+        lambda r: httpx.Response(201 if r.method == "POST" else 404, json={})
+    )
+    gh.ensure_labels({"needs triage/x": "ff0000"})
+    gh.remove_label(7, "a/b c")
+    gh.user_id("specster[bot]")
+    assert [(r.method, r.url.raw_path) for r in seen] == [
+        ("GET", b"/repos/o/r/labels/needs%20triage%2Fx"),
+        ("POST", b"/repos/o/r/labels"),
+        ("DELETE", b"/repos/o/r/issues/7/labels/a%2Fb%20c"),
+        ("GET", b"/users/specster%5Bbot%5D"),
+    ]
+    assert json.loads(seen[1].content) == {"name": "needs triage/x", "color": "ff0000"}
+
+
+def test_an_unexpected_branch_status_is_an_error_naming_it() -> None:
+    gh, _ = recording_client(httpx.Response(204))
+    with pytest.raises(GitHubError) as e:
+        gh.branch_exists("feat")
+    assert str(e.value) == "check branch feat: HTTP 204"
+
+
+def test_get_pull_reads_every_field_and_a_draft() -> None:
+    pull = _pull_json() | {"draft": True, "body": "text"}
+    pull["head"] = {"sha": "h1", "ref": "feat", "repo": {"full_name": "fork/r"}}
+    assert recording_client(httpx.Response(200, json=pull))[0].get_pull(9) == PullInfo(
+        number=9,
+        state="open",
+        draft=True,
+        title="T",
+        body="text",
+        author="ana",
+        author_association="MEMBER",
+        head_sha="h1",
+        head_ref="feat",
+        head_repo="fork/r",
+        base_sha="b1",
+        base_ref="main",
+        base_repo="o/r",
+    )
+
+
+def test_get_pull_defaults_what_github_omits() -> None:
+    pull = {
+        "number": 9,
+        "state": "closed",
+        "title": "T",
+        "head": {"sha": "h1", "ref": "feat"},
+        "base": {"sha": "b1", "ref": "main", "repo": None},
+    }
+    info = recording_client(httpx.Response(200, json=pull))[0].get_pull(9)
+    assert (info.author, info.author_association, info.body, info.draft) == (
+        "ghost",
+        "NONE",
+        "",
+        False,
+    )
+    assert (info.head_repo, info.base_repo) == ("", "")
+
+
+def test_pull_files_keep_every_field_of_each_file() -> None:
+    changed = {"filename": "x.py", "status": "added", "additions": 3, "deletions": 2, "patch": "+"}
+    assert _files_client([[changed]]).pull_files(9).files == (PullFile("x.py", "added", 3, 2, "+"),)
+
+
+def test_pull_files_fill_the_patch_budget_exactly_without_truncating() -> None:
+    half = "+" * (github.MAX_PULL_PATCH_CHARS // 2)
+    result = _files_client([[_file(1, half), _file(2, half)]]).pull_files(9)
+    assert len(result.files) == 2
+    assert result.truncated is False
+
+
+def test_pull_files_count_every_patch_against_the_budget() -> None:
+    budget = github.MAX_PULL_PATCH_CHARS
+    sizes = (budget // 2, budget // 4, budget // 2)
+    result = _files_client([[_file(i, "+" * n) for i, n in enumerate(sizes)]]).pull_files(9)
+    assert len(result.files) == 2
+    assert result.truncated is True
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (httpx.Response(422, json={"message": "Invalid"}), "Invalid"),
+        (httpx.Response(422, json={}), ""),
+        (httpx.Response(422, json={"message": "Invalid", "errors": []}), "Invalid"),
+        (httpx.Response(422, json={"message": "Invalid", "errors": [{}]}), "Invalid"),
+        (httpx.Response(422, json={"message": "Invalid", "errors": ["odd"]}), "Invalid"),
+        (
+            httpx.Response(
+                422,
+                json={"message": "Invalid", "errors": [{"message": "one"}, {"message": "two"}]},
+            ),
+            "Invalid (one)",
+        ),
+        (httpx.Response(422, json={"errors": [{"message": "one"}]}), " (one)"),
+        (httpx.Response(502, text="<html>gateway</html>"), "<html>gateway</html>"),
+        (httpx.Response(502, json=["not", "a", "dict"]), '["not","a","dict"]'),
+        (httpx.Response(502, text="x" * 600), "x" * 500),
+    ],
+)
+def test_a_refusal_carries_the_message_github_gave(response: httpx.Response, message: str) -> None:
+    gh, _ = recording_client(response)
+    with pytest.raises(GitHubError) as e:
+        gh.update_pull(5, "b")
+    assert str(e.value) == f"update pull request: HTTP {response.status_code}: {message}"

@@ -733,8 +733,9 @@ def test_body_over_the_limit_drops_evidence_items_with_a_note() -> None:
         item(f"r{i}", json_capture("a\n"), json_capture("b" * 3_900 + "\n")) for i in range(60)
     ]
     body = render_pr_body(view(evidence=evidence_run(*items)), bare())
-    assert len(body) <= BODY_MAX and "evidence requests left out" in body
-    assert "Closes #7" in body and "| `r59` |" in body
+    assert len(body) <= BODY_MAX and "Closes #7" in body and "| `r59` |" in body
+    kept = body.count("<summary><code>r")
+    assert 0 < kept < 60 and f"{60 - kept} of 60 evidence requests left out" in body
 
 
 def shots(tag: str) -> tuple[Shot, ...]:
@@ -983,3 +984,281 @@ def test_a_fence_defangs_what_only_specster_writes() -> None:
     quoted = fence('<!-- specster:answered c1 -->\n<details data-specster="hidden">\n<!-- x -->')
     assert "<!-- specster:" not in quoted and "<details data-specster" not in quoted
     assert "<‍!-- specster:answered c1 -->" in quoted and "<!-- x -->" in quoted
+
+
+VISIBLE_ENDS = "\n<details data-specster"
+
+
+def visible(body: str) -> str:
+    return body.split(VISIBLE_ENDS, 1)[0]
+
+
+def plain() -> RenderContext:
+    return RenderContext(PersonaConfig(header=False), BM, (), ())
+
+
+def mixed_report() -> BuildReport:
+    b = PlanTask(id="b", title="B", description="d", files=["b.py"], acceptance=["x"])
+    tests = RunResult(("pytest",), 1, "line one\nline two", False, None, 1.0)
+    done = TaskRecord(
+        A,
+        "done",
+        reason="never shown for a done task",
+        commits=[Commit("abcdef123", "feat(a): add A")],
+        escalated_to="big-1",
+    )
+    return dataclasses.replace(
+        view().report,
+        tasks=[done, TaskRecord(b, "pending", reason="later")],
+        final_tests=tests,
+        has_tests=True,
+    )
+
+
+def test_the_pr_body_is_laid_out_section_by_section() -> None:
+    body = render_pr_body(
+        view(
+            report=mixed_report(),
+            spec_text="no objective here",
+            unapplied=[("bea", "https://x/c/2")],
+        ),
+        plain(),
+    )
+    assert visible(body) == (
+        "**Spec:** https://x/c/1\n\n"
+        "| Task | Status | Commit |\n|---|---|---|\n"
+        "| `a` | done (escalated to `big-1`) | `abcdef1` feat(a): add A |\n"
+        "| `b` | not started: later | \u2014 |\n\n"
+        "**Tests:** Tests fail on the branch (exit 1).\n\n```\nline one\nline two\n```\n\n"
+        "**Minor findings**\n- `a` minor `app.py`: rename &lt;x>\n\n"
+        "**Comments after the spec, not applied: add `ai-spec` again to fold them in**\n"
+        "- bea: https://x/c/2\n\n"
+        "Closes #7\n\n"
+    )
+
+
+def test_the_pr_body_keeps_its_objective_above_the_evidence() -> None:
+    body = render_pr_body(view(evidence=evidence_run(USERS)), plain())
+    assert visible(body).startswith("**Objective.** Export CSV.\n\n| Task | Status | Commit |")
+    assert body.index("**Before and after**") < body.index("Closes #7")
+
+
+def test_the_build_comment_is_laid_out_section_by_section() -> None:
+    pending = Finding(task_id="a", file="app.py", severity="critical", description="bad")
+    report = dataclasses.replace(
+        mixed_report(), status="not_approved", reason="because", pending=[pending]
+    )
+    body = render_build(
+        view(
+            report=report,
+            pr_url=None,
+            branch_url="https://b",
+            unapplied=[("bea", "https://x/c/2")],
+            evidence_note="note <x>",
+        ),
+        plain(),
+    )
+    assert visible(body) == (
+        "**The reviewer did not approve the build**\n\n"
+        "**Branch:** [`specster/issue-7`](https://b)\n\n"
+        "| Task | Status | Commit |\n|---|---|---|\n"
+        "| `a` | done (escalated to `big-1`) | `abcdef1` feat(a): add A |\n"
+        "| `b` | not started: later | \u2014 |\n\n"
+        "**Tests:** Tests fail on the branch (exit 1).\n\n```\nline one\nline two\n```\n\n"
+        "**Findings still open**\n- `a`\n  - critical `app.py`: bad\n\n"
+        "because\n\n"
+        "**Comments after the spec, not applied: add `ai-spec` again to fold them in**\n"
+        "- bea: https://x/c/2\n\n"
+        "note &lt;x>\n\n"
+        "A person needs to take it from here.\n"
+    )
+
+
+def test_a_build_comment_without_a_branch_says_so_between_blank_lines() -> None:
+    report = dataclasses.replace(mixed_report(), status="failed")
+    body = visible(render_build(view(report=report, pr_url=None), plain()))
+    assert body.startswith(
+        "**The build failed**\n\nNothing was committed, so no branch was pushed.\n\n|"
+    )
+
+
+def test_an_opened_pull_request_is_linked_and_the_next_step_is_the_review() -> None:
+    report = dataclasses.replace(mixed_report(), status="not_approved")
+    body = visible(render_build(view(report=report, pr_url="https://pr/1"), plain()))
+    assert body.startswith("**Pull request opened**\n\nhttps://pr/1\n\n|")
+    assert body.endswith("\n\nReview the pull request.\n")
+
+
+def test_pending_findings_only_show_for_a_build_that_was_not_approved() -> None:
+    pending = Finding(task_id="a", file="app.py", severity="critical", description="bad")
+    report = dataclasses.replace(mixed_report(), status="failed", pending=[pending])
+    assert "Findings still open" not in render_build(view(report=report, pr_url=None), plain())
+
+
+@pytest.mark.parametrize(
+    ("timed_out", "exit_code", "said"),
+    [
+        (True, 1, "Tests timed out on the branch."),
+        (False, None, "Tests timed out on the branch."),
+        (False, 2, "Tests fail on the branch (exit 2)."),
+    ],
+)
+def test_final_tests_that_timed_out_or_never_exited_are_called_timeouts(
+    timed_out: bool, exit_code: int | None, said: str
+) -> None:
+    run = RunResult(("pytest",), exit_code, "out", timed_out, None, 1.0)
+    report = dataclasses.replace(mixed_report(), final_tests=run)
+    assert f"**Tests:** {said}\n" in render_pr_body(view(report=report), plain())
+
+
+def task_tests_report(*records: TaskRecord) -> BuildReport:
+    return dataclasses.replace(
+        failed_view().report, status="failed", tasks=list(records), final_tests=None
+    )
+
+
+def test_each_failed_task_keeps_its_own_last_test_run_in_order() -> None:
+    def failing(task_id: str, exit_code: int | None, timed_out: bool, output: str) -> TaskRecord:
+        task = PlanTask(id=task_id, title="T", description="d", files=["f.py"], acceptance=["x"])
+        run = RunResult(("pytest",), exit_code, output, timed_out, None, 1.0)
+        return TaskRecord(task, "failed", last_tests=run)
+
+    green = TaskRecord(A, "done", last_tests=RunResult(("pytest",), 0, "fine", False, None, 1.0))
+    quiet = TaskRecord(A, "failed")
+    wrongly_red = TaskRecord(
+        A, "done", last_tests=RunResult(("pytest",), 1, "ignored", False, None, 1.0)
+    )
+    report = task_tests_report(
+        green,
+        quiet,
+        wrongly_red,
+        failing("c", 1, False, "x" * 3_001),
+        failing("d", 137, True, "second"),
+        failing("e", None, False, "third"),
+    )
+    body = visible(render_build(view(report=report, pr_url=None), plain()))
+    tail = (
+        "Last test run of `c` failed (exit 1).\n\n```\n" + "x" * 3_000 + "\n```\n\n"
+        "Last test run of `d` timed out.\n\n```\nsecond\n```\n\n"
+        "Last test run of `e` timed out.\n\n```\nthird\n```\n\n"
+    )
+    assert tail in body and "fine" not in body and "ignored" not in body
+    notes = extract_markers(render_build(view(report=report, pr_url=None), plain()))[-1]
+    assert notes.truncations == ["test output of c cut to the last 3,000 of 3,001 characters"]
+
+
+def test_the_notes_of_two_failed_tasks_are_both_kept() -> None:
+    def failing(task_id: str) -> TaskRecord:
+        task = PlanTask(id=task_id, title="T", description="d", files=["f.py"], acceptance=["x"])
+        return TaskRecord(
+            task, "failed", last_tests=RunResult(("pytest",), 1, "y" * 3_500, False, None, 1.0)
+        )
+
+    body = render_build(
+        view(report=task_tests_report(failing("c"), failing("d")), pr_url=None), plain()
+    )
+    assert extract_markers(body)[-1].truncations == [
+        "test output of c cut to the last 3,000 of 3,500 characters",
+        "test output of d cut to the last 3,000 of 3,500 characters",
+    ]
+
+
+def test_test_output_is_cut_to_exactly_its_last_3000_characters() -> None:
+    output = "a" * 2_000 + "b" * 3_000
+    run = RunResult(("pytest",), 1, output, False, None, 1.0)
+    body = render_pr_body(
+        view(report=dataclasses.replace(mixed_report(), final_tests=run)), plain()
+    )
+    assert "```\n" + "b" * 3_000 + "\n```" in body and "a" not in visible(body).split("```")[1]
+    assert extract_markers(body)[-1].truncations == [
+        "test output cut to the last 3,000 of 5,000 characters"
+    ]
+
+
+def test_test_output_of_exactly_the_cut_length_is_shown_whole() -> None:
+    run = RunResult(("pytest",), 1, "z" * 3_000, False, None, 1.0)
+    body = render_pr_body(
+        view(report=dataclasses.replace(mixed_report(), final_tests=run)), plain()
+    )
+    assert "```\n" + "z" * 3_000 + "\n```" in body and extract_markers(body)[-1].truncations == []
+
+
+def many_tasks(count: int) -> list[TaskRecord]:
+    return [
+        TaskRecord(
+            PlanTask(id=f"t{i}", title="T", description="d", files=["f.py"], acceptance=["x"]),
+            "done",
+            commits=[Commit("abcdef123", "feat(a): " + "w" * 100)],
+        )
+        for i in range(count)
+    ]
+
+
+def links_to(count: int) -> list[tuple[str, str]]:
+    return [(f"user{i}", f"https://x/c/{i}" + "u" * 60) for i in range(count)]
+
+
+def one_note(body: str, what: str, total: int) -> int:
+    [note] = [n for n in extract_markers(body)[-1].truncations if f" {what} left out" in n]
+    found = re.fullmatch(
+        rf"(\d+) of {total} {what} left out: the body would pass 60,000 characters", note
+    )
+    assert found is not None, note
+    assert len(body) <= BODY_MAX
+    return int(found.group(1))
+
+
+@pytest.mark.parametrize("build", [False, True])
+def test_an_oversized_comment_keeps_as_many_task_rows_as_fit(build: bool) -> None:
+    report = dataclasses.replace(mixed_report(), tasks=many_tasks(500), final_tests=None)
+    if build:
+        body = render_build(view(report=report, pr_url=None), plain())
+    else:
+        body = render_pr_body(view(report=report), plain())
+    left_out = one_note(body, "task rows", 500)
+    assert 0 < left_out < 500 and body.count("| `t") == 500 - left_out
+
+
+@pytest.mark.parametrize("build", [False, True])
+def test_an_oversized_comment_keeps_as_many_unapplied_links_as_fit(build: bool) -> None:
+    if build:
+        body = render_build(view(pr_url=None, unapplied=links_to(1_000)), plain())
+    else:
+        body = render_pr_body(view(unapplied=links_to(1_000)), plain())
+    left_out = one_note(body, "unapplied comments", 1_000)
+    assert 0 < left_out < 1_000 and body.count("\n- user") == 1_000 - left_out
+
+
+def test_an_oversized_build_comment_keeps_as_many_pending_findings_as_fit() -> None:
+    many = [
+        Finding(task_id="a", file="app.py", severity="critical", description=f"bad {i} " * 12)
+        for i in range(2_000)
+    ]
+    report = dataclasses.replace(view().report, status="not_approved", pending=many, minor=[])
+    body = render_build(view(report=report, pr_url=None), plain())
+    left_out = one_note(body, "pending findings", 2_000)
+    assert 0 < left_out < 2_000 and body.count("\n  - critical") == 2_000 - left_out
+
+
+def test_an_oversized_pr_body_keeps_as_many_minor_findings_as_fit() -> None:
+    many = [
+        Finding(task_id="a", file="app.py", severity="minor", description=f"finding {i} " * 10)
+        for i in range(2_000)
+    ]
+    body = render_pr_body(view(report=dataclasses.replace(view().report, minor=many)), plain())
+    left_out = one_note(body, "minor findings", 2_000)
+    assert 0 < left_out < 2_000 and body.count("\n- `a` minor") == 2_000 - left_out
+
+
+def test_a_pr_body_with_an_empty_evidence_run_has_no_evidence_section() -> None:
+    body = render_pr_body(view(evidence=evidence_run()), plain())
+    assert "Before and after" not in body
+
+
+def test_an_oversized_pr_body_keeps_the_evidence_it_can_when_the_rest_fits() -> None:
+    items = [
+        item(f"r{i}", json_capture("a\n"), json_capture("b" * 3_900 + "\n")) for i in range(60)
+    ]
+    body = render_pr_body(view(evidence=evidence_run(*items)), plain())
+    left_out = one_note(body, "evidence requests", 60)
+    assert 0 < left_out < 60 and body.count("<summary><code>r") == 60 - left_out

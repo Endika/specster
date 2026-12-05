@@ -92,23 +92,27 @@ def _signal_name(number: int) -> str:
         return f"signal {number}"
 
 
+def _fields(text: str) -> dict[str, str]:
+    return dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+
+
 def _scan(uid: int) -> dict[int, tuple[str, str]]:
     found: dict[int, tuple[str, str]] = {}
     for status in Path("/proc").glob("[0-9]*/status"):
         try:
-            fields = dict(
-                line.split(":", 1) for line in status.read_text().splitlines() if ":" in line
-            )
+            fields = _fields(status.read_text())
         except OSError:
             continue
         state = fields.get("State", "").strip()[:1]
-        if str(uid) in fields.get("Uid", "").split() and state:
+        # A missing Uid line and an empty one both match no uid.
+        uids = fields.get("Uid", "").split()  # pragma: no mutate
+        if str(uid) in uids and state:
             found[int(status.parent.name)] = (state, fields.get("PPid", "").strip())
     return found
 
 
 def _slot_states(uid: int) -> dict[int, str]:
-    return {pid: state for pid, (state, _) in _scan(uid).items() if state not in "ZX"}
+    return {pid: state for pid, (state, _) in _scan(uid).items() if state not in ("Z", "X")}
 
 
 def _collect(uid: int) -> None:
@@ -233,7 +237,7 @@ def _status(pid: int | str) -> dict[str, str] | None:
         text = Path(f"/proc/{pid}/status").read_text()
     except OSError:
         return None
-    return dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+    return _fields(text)
 
 
 def _kill_pending(fields: Mapping[str, str]) -> bool:
@@ -280,7 +284,8 @@ class Sandbox:
         self._time_left = time_left
         self._max_file = max_file_bytes
         self._max_procs = max_procs
-        self._locked = False
+        # Its only reader is `not self._locked`, which treats None and False alike.
+        self._locked = False  # pragma: no mutate
         self._timeout_s = timeout_s
         self._max = output_max_bytes
         self._extra_env = dict(extra_env)
@@ -430,10 +435,12 @@ class Sandbox:
         cut = None
         if total > keep:
             # Drop a multi-byte character split by the cut instead of decoding it into U+FFFD.
-            lead = next((i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80), 0)
+            # With no lead byte in the first four, None and 0 both slice from the start.
+            heads = (i for i, b in enumerate(data[:4]) if b & 0xC0 != 0x80)
+            lead = next(heads, 0)  # pragma: no mutate
             data = data[lead:]
             cut = f"{label}: output cut to the last {_size(self._max)} of {_size(total)}"
-        text = data.decode("utf-8", errors="replace")
+        text = data.decode("utf-8", "replace")
         if code is not None and code < 0:
             text += f"\n{label}: killed by {_signal_name(-code)}"
             if code == -signal.SIGXFSZ:
