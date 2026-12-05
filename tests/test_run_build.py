@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -12,13 +13,23 @@ import httpx
 import pytest
 
 from specster.browser import Installer
-from specster.config import ModelConfig
-from specster.git import BOT_EMAIL, Author, Git
-from specster.github import GitHubRest, Issue, PullRequest
-from specster.llm.base import ChatModel, ToolCall
+from specster.build import BuildReport, BuildSetup, Outcome, TaskRecord
+from specster.config import ModelConfig, load_config
+from specster.event import parse_event
+from specster.evidence import EvidenceRun, SideProblem
+from specster.evidence_branch import EvidenceBranchError
+from specster.git import BOT_EMAIL, Author, Git, GitError
+from specster.github import Comment, GitHubError, GitHubRest, Issue, PullRequest
+from specster.llm.base import ChatModel, ToolCall, Usage
+from specster.llm.factory import ProviderConfigError
 from specster.metrics import RunMetrics, encode_marker, last_marker
+from specster.render import hint
 from specster.run import Env, main
 from specster.sandbox import Identity, RunResult, Sandbox, SandboxError
+from specster.schemas import PlanTask
+from specster.skills import Skill, SkillBook
+from specster.usecases.build_phase import BuildPhase, give_back, skill_facts
+from specster.usecases.context import NO_CHECKOUT, RunContext, describe
 from tests.fakes import (
     FakeTracker,
     ScriptBook,
@@ -40,8 +51,10 @@ from tests.test_build import (
     app,
     free_port,
     refuse_install,
+    refuse_mise,
 )
 from tests.test_evidence_branch import ls_tree
+from tests.test_render import HOME, NEW, USERS
 from tests.test_sandbox import ROOT_ONLY
 
 CHECK = json.dumps([sys.executable, "-c", "import app; assert app.A == 1"])
@@ -682,3 +695,688 @@ def test_a_failed_link_says_the_files_are_on_the_branch(tmp_path: Path) -> None:
     assert "could not be updated with the link: update pull request: HTTP 502" in comment
     m = last_marker(comment)
     assert m is not None and m.outcome == "pr_opened"
+
+
+ES = "persona:\n  language: es\n"
+TASK_A = PlanTask(id="a", title="A", description="d", files=["app.py"], acceptance=["x"])
+
+
+def stub_report(status: Outcome = "approved", **changes: Any) -> BuildReport:
+    report = BuildReport(
+        "approved",
+        "",
+        [TaskRecord(TASK_A, "done")],
+        "b" * 40,
+        "h" * 40,
+        None,
+        False,
+        None,
+        [],
+        [],
+        0,
+        0,
+        0,
+        [],
+        [],
+    )
+    return dataclasses.replace(report, status=status, **changes)
+
+
+def stub_build(
+    monkeypatch: pytest.MonkeyPatch,
+    report: BuildReport | None = None,
+    during: Callable[[BuildSetup], None] | None = None,
+) -> list[BuildSetup]:
+    seen: list[BuildSetup] = []
+
+    def fake(setup: BuildSetup) -> BuildReport:
+        seen.append(setup)
+        if during is not None:
+            during(setup)
+        return report or stub_report()
+
+    monkeypatch.setattr("specster.usecases.build_phase.run_build", fake)
+    return seen
+
+
+def new_phase(
+    e: Env,
+    tr: FakeTracker,
+    *,
+    identity: Callable[[int], Identity | None] = unprivileged,
+    started: float = 0.0,
+    now: float = 0.0,
+) -> tuple[BuildPhase, RunContext]:
+    cfg = load_config(e.workspace / e.config_path)
+    trigger = parse_event(e.event_name, json.loads(e.event_path.read_text()), None, None)
+    run = RunContext(e, tr, cfg, 7, started, lambda: now, "build")
+    phase = BuildPhase(
+        run,
+        trigger,
+        models(book(), approve()),
+        lambda *_: b"",
+        identity,
+        refuse_install,
+        refuse_mise,
+    )
+    return phase, run
+
+
+def unpriced() -> str:
+    m = RunMetrics(run_id="1", outcome="spec", provider="fake", model="fake-1", cost_usd=None)
+    return f"earlier run\n{encode_marker(m)}"
+
+
+def test_the_label_added_before_the_spec_was_posted_refuses_the_build(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.label_events = {"ai-build": T0 - timedelta(hours=1)}
+    worker = ScriptBook({})
+    assert go(e, tr, worker, ScriptedModel([])) == 1
+    assert "The `ai-build` label was added before the spec was posted" in tr.posted[-1]
+    assert worker.sessions == {}
+
+
+def test_a_dispatch_never_asks_when_the_label_was_added(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    e = dataclasses.replace(
+        e, event_name="workflow_dispatch", dispatch_issue="7", dispatch_phase="build"
+    )
+    tr.label_events = {"ai-build": T0 - timedelta(hours=1)}
+    assert go(e, tr, book(), approve()) == 0 and tr.pulls
+
+
+def test_an_issue_body_edited_after_the_spec_refuses_the_build(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.edited_at = T0 + timedelta(hours=2)
+    assert go(e, tr, ScriptBook({}), ScriptedModel([])) == 1
+    assert "The issue body was edited after the spec" in tr.posted[-1]
+
+
+def test_a_refusal_off_the_default_branch_speaks_the_comment_language(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path, ES)
+    e = dataclasses.replace(e, ref="refs/heads/feature")
+    assert go(e, tr, ScriptBook({}), ScriptedModel([])) == 1
+    assert hint("es", "hint_default_branch") in tr.posted[-1]
+
+
+def test_another_bots_runs_do_not_spend_this_issues_budget(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    other = Comment(0, "other[bot]", "Bot", "NONE", paid(8.5), T0, T0)
+    tr.comments.insert(0, other)
+    assert go(e, tr, book(), approve()) == 0 and tr.pulls
+
+
+@pytest.mark.parametrize("spent", [8.0, 8.5])
+def test_an_issue_budget_that_is_met_exactly_is_spent(tmp_path: Path, spent: float) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.comments.insert(0, bot_comment(0, paid(spent), T0 - timedelta(days=1)))
+    assert go(e, tr, ScriptBook({}), ScriptedModel([])) == 0
+    assert f"${spent:.2f} (+1 runs with unknown cost) of $8.00." in tr.posted[-1]
+    assert tr.pulls == []
+
+
+def test_the_spent_budget_comment_counts_unpriced_runs_and_costs_nothing(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path, "models:\n  worker: {provider: anthropic, model: worker-9}\n")
+    tr.comments.insert(0, bot_comment(0, paid(8.5), T0 - timedelta(days=1)))
+    tr.comments.insert(0, bot_comment(9, unpriced(), T0 - timedelta(days=2)))
+    phase, run = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert "$8.50 (+2 runs with unknown cost) of $8.00." in tr.posted[-1]
+    m = last_marker(tr.posted[-1])
+    worker = run.cfg.models.worker
+    assert worker.model == "worker-9" and run.cfg.models.planner.model != "worker-9"
+    assert m is not None and m.outcome == "budget_exhausted" and m.cost_usd == 0.0
+    assert (m.provider, m.model) == (worker.provider, worker.model)
+    assert m.warnings == ["2 previous runs have unknown cost and are not counted in the budget"]
+    assert run.final is not None and run.final[0] == "budget_exhausted" and run.final[1] == m
+
+
+def test_a_build_with_exactly_its_cap_left_has_no_low_budget_warning(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.comments.insert(0, bot_comment(0, paid(3.0), T0 - timedelta(days=1)))
+    assert go(e, tr, book(), approve()) == 0
+    m = last_marker(tr.posted[-1])
+    assert m is not None
+    assert not any("budget has" in w for w in m.warnings), m.warnings
+
+
+def test_the_low_budget_warning_names_both_amounts(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.comments.insert(0, bot_comment(0, paid(6.0), T0 - timedelta(days=1)))
+    assert go(e, tr, book(), approve()) == 0
+    m = last_marker(tr.posted[-1])
+    assert (
+        m is not None
+        and (
+            "the issue budget has $2.00 left of $8.00, below budget.max_usd_per_build: "
+            "this build stops at $2.00"
+        )
+        in m.warnings
+    )
+
+
+def refuse_root(_identity: Identity | None) -> None:
+    raise SandboxError("must start as root")
+
+
+def a_docker_socket_problem(_path: str) -> str:
+    return "the docker socket is open to everyone"
+
+
+def pull_refused(status: int) -> Callable[[Env, FakeTracker, pytest.MonkeyPatch], Env]:
+    def setup(e: Env, tr: FakeTracker, _mp: pytest.MonkeyPatch) -> Env:
+        tr.pull_error, tr.pull_status = "create pull request: refused", status
+        return e
+
+    return setup
+
+
+def branch_exists(e: Env, tr: FakeTracker, _mp: pytest.MonkeyPatch) -> Env:
+    tr.remote_branches.add("specster/issue-7")
+    return e
+
+
+def not_root(e: Env, _tr: FakeTracker, mp: pytest.MonkeyPatch) -> Env:
+    mp.setattr("specster.usecases.build_phase.require_root", refuse_root)
+    return e
+
+
+def docker_open(e: Env, _tr: FakeTracker, mp: pytest.MonkeyPatch) -> Env:
+    mp.setattr("specster.usecases.build_phase.docker_socket_problem", a_docker_socket_problem)
+    return e
+
+
+def no_checkout(e: Env, _tr: FakeTracker, _mp: pytest.MonkeyPatch) -> Env:
+    shutil.rmtree(e.workspace / ".git")
+    return e
+
+
+def sandbox_breaks(e: Env, _tr: FakeTracker, mp: pytest.MonkeyPatch) -> Env:
+    mp.setattr("specster.usecases.build_phase.Sandbox", Broken)
+    return e
+
+
+def push_fails(e: Env, _tr: FakeTracker, _mp: pytest.MonkeyPatch) -> Env:
+    return dataclasses.replace(e, server_url=str(e.workspace.parent / "nowhere"))
+
+
+FAILURES = [
+    (branch_exists, "Branch specster/issue-7 already exists", "hint_branch_exists", {}),
+    (not_root, "must start as root", "hint_root", {}),
+    (docker_open, "the docker socket is open to everyone", "hint_docker_socket", {}),
+    (no_checkout, NO_CHECKOUT, "hint_checkout", {}),
+    (sandbox_breaks, "survived the kill", "hint_sandbox", {}),
+    (push_fails, "the branch could not be pushed", "hint_push", {}),
+    (pull_refused(403), "create pull request: refused", "hint_pull_403", {}),
+    (pull_refused(422), "create pull request: refused", "hint_pull_other", {"status": 422}),
+]
+
+
+@pytest.mark.parametrize(
+    ("setup", "message", "key", "values"),
+    FAILURES,
+    ids=[f[2] + str(f[3].get("status", "")) for f in FAILURES],
+)
+def test_every_build_failure_says_what_happened_and_how_to_fix_it_in_the_comment_language(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: Callable[[Env, FakeTracker, pytest.MonkeyPatch], Env],
+    message: str,
+    key: str,
+    values: dict[str, object],
+) -> None:
+    e, tr, _ = world(tmp_path, ES)
+    e = setup(e, tr, monkeypatch)
+    assert go(e, tr, book(), approve()) == 1
+    comment = tr.posted[-1]
+    assert message in comment
+    assert f"**C\u00f3mo arreglarlo:** {hint('es', key, label='ai-build', **values)}" in comment
+
+
+def test_a_checkout_behind_the_default_branch_names_both_commits_and_speaks_the_language(
+    tmp_path: Path,
+) -> None:
+    e, tr, _ = world(tmp_path, ES)
+    tip = behind(e.workspace)
+    git = Git(e.workspace, Author("t", BOT_EMAIL), tmp_path / "h")
+    git.run("update-ref", "refs/remotes/origin/main", tip)
+    assert go(e, tr, ScriptBook({}), ScriptedModel([])) == 1
+    base = git.head()
+    assert f"The checkout is at {base[:12]}, not at the tip of main ({tip[:12]})" in tr.posted[-1]
+    assert hint("es", "hint_head", label="ai-build") in tr.posted[-1]
+
+
+@pytest.mark.parametrize(
+    ("broken", "key"),
+    [("m-work", "models.worker"), ("m-review", "models.reviewer"), ("m-up", "models.escalation")],
+)
+def test_a_role_whose_model_cannot_be_made_names_its_setting(
+    tmp_path: Path, broken: str, key: str
+) -> None:
+    config = (
+        "models:\n  worker: {provider: anthropic, model: m-work}\n"
+        "  reviewer: {provider: anthropic, model: m-review, effort: high}\n"
+        "  escalation: {provider: anthropic, model: m-up}\n"
+    ) + ES
+    e, tr, _ = world(tmp_path, config)
+
+    def make(cfg: ModelConfig) -> ChatModel:
+        if cfg.model == broken:
+            raise ProviderConfigError(f"no credentials for {cfg.model}")
+        return approve() if is_reviewer(cfg) else book()
+
+    assert main(e, tr, make, lambda *_: b"", timer=lambda: 0.0, identity=unprivileged) == 1
+    assert f"no credentials for {broken}" in tr.posted[-1]
+    assert hint("es", "hint_role_model", key=key) in tr.posted[-1]
+
+
+def test_without_an_escalation_model_a_stuck_task_is_not_retried(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    stuck = ScriptBook({'id="a"': [["thinking", "still thinking"]]})
+    assert go(e, tr, stuck, approve()) == 0
+    m = last_marker(tr.posted[-1])
+    assert m is not None and m.outcome == "build_failed" and set(m.roles) == {"worker"}
+
+
+def test_each_phase_fetches_its_skills_and_a_shared_warning_is_reported_once(
+    tmp_path: Path,
+) -> None:
+    url = "https://example.com/tdd.md"
+    skills = f"skills:\n  autodiscover: false\n  sources:\n    - {{url: {url}, phases: all}}\n"
+    e, tr, _ = world(tmp_path, skills)
+    calls: list[tuple[str, Mapping[str, str]]] = []
+
+    def fetch(target: str, headers: Mapping[str, str]) -> bytes:
+        calls.append((target, headers))
+        return b"---\nname: tdd\n---\nTest first.\n"
+
+    assert (
+        main(e, tr, models(book(), approve()), fetch, timer=lambda: 0.0, identity=unprivileged) == 0
+    )
+    assert calls == [(url, {}), (url, {})]
+    m = last_marker(tr.posted[-1])
+    assert m is not None and m.warnings[1:] == [f"{url}: no sha256 pinned"]
+    assert m.skills_available == ["tdd"]
+
+
+def test_the_repository_map_leaves_out_what_the_config_excludes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = 'repo_map:\n  exclude: ["secret/"]\n'
+    e, tr, _ = world(tmp_path, config, files={"secret/x.py": "S = 1\n"})
+    seen = stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert "app.py" in seen[0].repo_map.text and "secret" not in seen[0].repo_map.text
+
+
+def test_without_an_escalation_model_the_build_gets_no_way_to_escalate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    seen = stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert seen[0].make_escalation is None
+
+
+def test_a_cut_repository_map_is_reported_ahead_of_the_builds_own_cuts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {f"pkg/deep/f{i:03}.py": "x = 1\n" for i in range(200)}
+    e, tr, _ = world(tmp_path, "repo_map:\n  max_tokens: 40\n", files=files)
+    seen = stub_build(monkeypatch, stub_report(truncations=["build cut"]))
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    cut = seen[0].repo_map.truncation
+    assert cut is not None and "depth" in cut
+    m = last_marker(tr.posted[-1])
+    assert m is not None and m.truncations == [cut, "build cut"]
+
+
+def test_the_build_is_given_its_clock_sandboxes_and_installers_from_the_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = "  max_minutes: 30\n  test_timeout_s: 77\n  test_output_max_kb: 3\n"
+    config += "  test_output_max_file_mb: 5\n"
+    e, tr, _ = world(tmp_path, config)
+    slots: list[int] = []
+    taken: list[tuple[float, Sandbox, BuildSetup]] = []
+
+    def identity(slot: int) -> Identity | None:
+        slots.append(slot)
+        return None
+
+    def during(setup: BuildSetup) -> None:
+        taken.append((setup.time_left() if setup.time_left else -1.0, setup.make_sandbox(3), setup))
+
+    stub_build(monkeypatch, during=during)
+    phase, _ = new_phase(e, tr, identity=identity, started=5.0, now=105.0)
+    assert phase.execute() == 0
+    [(left, sandbox, setup)] = taken
+    assert left == 5.0 + 30 * 60 - 105.0 and slots[-1] == 3
+    assert (sandbox._timeout_s, sandbox._max, sandbox._max_file) == (77, 3 * 1024, 5 * 1024 * 1024)
+    assert sandbox._time_left is setup.time_left
+    assert setup.install_mise is refuse_mise and setup.install_browser is refuse_install
+    assert setup.config_path == ".github/specster/config.yml" and setup.prior_known_usd == 0.0
+
+
+def test_the_lock_down_report_is_logged_line_by_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e, tr, _ = world(tmp_path)
+    monkeypatch.setattr(
+        "specster.usecases.build_phase.lock_down", lambda *_: ["closed the checkout"]
+    )
+    stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert "specster: lock down: closed the checkout\n" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome"),
+    [
+        ("not_approved", "not_approved"),
+        ("failed", "build_failed"),
+        ("budget_exhausted", "budget_exhausted"),
+    ],
+)
+def test_a_build_that_ends_unapproved_finishes_with_its_outcome_and_asks_for_a_human(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: Outcome, outcome: str
+) -> None:
+    e, tr, _ = world(tmp_path)
+    stub_build(monkeypatch, stub_report(status))
+    phase, run = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert (tmp_path / "out.txt").read_text() == f"outcome={outcome}\n"
+    assert run.final is not None and run.final[0] == outcome
+    assert run.final[1] is not None and run.final[1].outcome == outcome
+    assert tr.issue.labels == ("needs-human", "spec-ready") and tr.pulls == []
+
+
+def test_the_run_metrics_carry_what_the_build_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path, "models:\n  worker: {provider: anthropic, model: worker-9}\n")
+
+    def during(setup: BuildSetup) -> None:
+        setup.ledger.add("worker", setup.cfg.models.worker, Usage(10, 20, 30, 40), 2)
+
+    report = stub_report(
+        review_rounds=2, test_runs=4, parallel_used=3, truncations=["cut"], warnings=["w"]
+    )
+    stub_build(monkeypatch, report, during)
+    phase, run = new_phase(e, tr)
+    assert phase.execute() == 0
+    m = last_marker(tr.posted[-1])
+    assert m is not None and m.phase == "build" and m.outcome == "pr_opened"
+    assert (m.provider, m.model) == ("anthropic", "worker-9") and set(m.roles) == {"worker"}
+    assert (m.input_tokens, m.cache_read_tokens, m.cache_write_tokens) == (10, 20, 30)
+    assert (m.output_tokens, m.turns) == (40, 2)
+    assert (m.review_rounds, m.test_runs, m.parallel_used) == (2, 4, 3)
+    assert (m.tasks_total, m.tasks_done, m.tasks_escalated) == (1, 1, 0)
+    assert (m.evidence_items, m.evidence_pages, m.evidence_problems) == (0, 0, 0)
+    unknown = "1 previous runs have unknown cost and are not counted in the budget"
+    assert m.truncations == ["cut"] and m.warnings == [unknown, "w"]
+    assert run.final is not None and run.final[0] == "pr_opened"
+    assert run.final[1] is not None and run.final[1].parallel_used == 3
+
+
+def test_the_run_metrics_count_the_evidence_and_the_escalated_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    problem = SideProblem("base", "not ready", "log")
+    evidence = EvidenceRun((USERS, NEW), (problem,), {}, (HOME,))
+    record = TaskRecord(TASK_A, "done", escalated_to="big-1")
+    stub_build(monkeypatch, stub_report(evidence=evidence, tasks=[record]))
+    monkeypatch.setattr("specster.usecases.build_phase.publish", lambda *_: "c0ffee")
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    m = last_marker(tr.posted[-1])
+    assert m is not None and (m.evidence_items, m.evidence_pages, m.evidence_problems) == (2, 1, 1)
+    assert m.tasks_escalated == 1
+
+
+def test_the_branch_is_pushed_with_the_token_and_linked_from_the_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    pushes: list[tuple[str, str, str]] = []
+    real = Git.push
+
+    def spy(self: Git, url: str, branch: str, token: str) -> None:
+        pushes.append((url, branch, token))
+        real(self, url, branch, token)
+
+    monkeypatch.setattr(Git, "push", spy)
+    reviewer = ScriptedModel(
+        [[ToolCall("r", "submit_review", {"verdict": "changes", "findings": []})]]
+    )
+    assert go(e, tr, book(), reviewer) == 0
+    assert pushes == [(f"{tmp_path}/remote/o/r.git", "specster/issue-7", "ghs_TOKEN")]
+    assert f"[`specster/issue-7`]({tmp_path}/remote/o/r/tree/specster/issue-7)" in tr.posted[-1]
+
+
+def untitled(body: str) -> str:
+    """The same approved plan, with no title line and no objective paragraph to show."""
+    return body.replace("### CSV", "###").replace("**Objective.**", "**Aim.**")
+
+
+def test_comments_after_the_spec_link_to_the_issue_and_the_spec_without_an_objective(
+    tmp_path: Path,
+) -> None:
+    e, tr, _ = world(tmp_path, "  allow_comments_after_spec: true\n")
+    tr.comments[0] = bot_comment(1, untitled(tr.comments[0].body), T0)
+    tr.comments.append(human(2, T0 + timedelta(minutes=5)))
+    assert go(e, tr, book(), approve()) == 0
+    issue = f"{tmp_path}/remote/o/r/issues/7"
+    assert f"**Spec:** {issue}#issuecomment-1\n" in tr.pulls[0][1]
+    assert f"- bea: {issue}#issuecomment-2\n" in tr.pulls[0][1]
+
+
+def test_a_spec_without_a_title_gives_the_pr_the_issue_title_with_no_closing_reference(
+    tmp_path: Path,
+) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.comments[0] = bot_comment(1, untitled(tr.comments[0].body), T0)
+    tr.issue = Issue(7, "  Fixes  #3\nfor  all ", "b", "ana", "NONE", ("ai-build", "spec-ready"))
+    assert go(e, tr, book(), approve()) == 0
+    assert tr.pulls[0][0] == "Fixes issue 3 for all"
+
+
+def test_a_pull_request_forbidden_to_the_token_says_to_enable_the_setting(tmp_path: Path) -> None:
+    e, tr, _ = world(tmp_path)
+    tr.pull_error = "create pull request: forbidden"
+    assert go(e, tr, book(), approve()) == 1
+    assert hint("en", "hint_pull_403") in tr.posted[-1]
+    assert "(HTTP 403)" not in tr.posted[-1]
+
+
+def test_the_evidence_upload_failure_is_logged_and_told_in_the_comment_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e, tr, _ = world(tmp_path, ES)
+    sent: list[tuple[str, str, str]] = []
+
+    def refuse(
+        _git: Git, url: str, token: str, folder: str, _files: Mapping[str, bytes], _s: Path
+    ) -> str:
+        sent.append((url, token, folder))
+        raise EvidenceBranchError("the branch is protected")
+
+    monkeypatch.setattr("specster.usecases.build_phase.publish", refuse)
+    stub_build(monkeypatch, stub_report(evidence=EvidenceRun((USERS,), (), {}, ())))
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert sent == [(f"{tmp_path}/remote/o/r.git", "ghs_TOKEN", "pr-1")]
+    note = hint("es", "evidence_upload_failed", why="the branch is protected")
+    assert note in tr.posted[-1]
+    log = capsys.readouterr().err
+    assert "specster: could not upload the evidence files: the branch is protected\n" in log
+
+
+def test_a_pull_request_that_cannot_be_updated_with_the_links_is_logged_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e, tr, _ = world(tmp_path, ES)
+
+    def refuse(_number: int, _body: str) -> None:
+        raise GitHubError("update pull request: HTTP 502", 502)
+
+    monkeypatch.setattr(tr, "update_pull", refuse)
+    monkeypatch.setattr("specster.usecases.build_phase.publish", lambda *_: "c0ffee")
+    stub_build(monkeypatch, stub_report(evidence=EvidenceRun((USERS,), (), {}, ())))
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    note = hint("es", "evidence_link_failed", why="update pull request: HTTP 502")
+    assert note in tr.posted[-1]
+    log = capsys.readouterr().err
+    expected = "specster: could not link the evidence files from the pull request: "
+    assert f"{expected}update pull request: HTTP 502\n" in log
+
+
+def test_the_scratch_directory_and_worktrees_are_cleaned_and_the_git_dir_handed_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    handed: list[Path] = []
+    ran: list[tuple[str, ...]] = []
+    real = Git.run
+
+    def spy(self: Git, *args: str, **kwargs: Any) -> str:
+        ran.append(args)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr("specster.usecases.build_phase.give_back", handed.append)
+    monkeypatch.setattr(Git, "run", spy)
+    seen = stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert handed == [e.workspace] and ("worktree", "prune") in ran
+    assert not seen[0].scratch.exists()
+
+
+def test_a_scratch_directory_that_is_already_gone_does_not_fail_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    stub_build(monkeypatch, during=lambda setup: shutil.rmtree(setup.scratch))
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+
+
+def test_a_failing_worktree_prune_is_logged_and_the_git_dir_still_handed_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e, tr, _ = world(tmp_path)
+    handed: list[Path] = []
+    real = Git.run
+
+    def failing(self: Git, *args: str, **kwargs: Any) -> str:
+        if args == ("worktree", "prune"):
+            raise GitError("prune said no")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr("specster.usecases.build_phase.give_back", handed.append)
+    monkeypatch.setattr(Git, "run", failing)
+    stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert "specster: could not prune worktrees: prune said no\n" in capsys.readouterr().err
+    assert handed == [e.workspace]
+
+
+def test_a_failure_before_the_checkout_is_in_use_has_nothing_to_tidy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+
+    def refuse(_login: str) -> int | None:
+        raise GitHubError("users: HTTP 500", 500)
+
+    monkeypatch.setattr(tr, "user_id", refuse)
+    phase, _ = new_phase(e, tr)
+    with pytest.raises(GitHubError, match="users: HTTP 500"):
+        phase.execute()
+
+
+def test_the_remote_default_branch_tip_is_asked_for_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, tr, _ = world(tmp_path)
+    ran: list[tuple[str, ...]] = []
+    real = Git.run
+
+    def spy(self: Git, *args: str, **kwargs: Any) -> str:
+        ran.append(args)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "run", spy)
+    stub_build(monkeypatch)
+    phase, _ = new_phase(e, tr)
+    assert phase.execute() == 0
+    assert (
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        "refs/remotes/origin/main^{commit}",
+    ) in ran
+
+
+def test_giving_the_git_dir_back_moves_it_to_the_workspace_owner_and_says_how_many(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[tuple[Path, int, int]] = []
+
+    def restore(top: Path, uid: int, gid: int) -> list[str]:
+        seen.append((top, uid, gid))
+        return ["a", "b"]
+
+    monkeypatch.setattr("specster.usecases.build_phase.restore_owner", restore)
+    give_back(tmp_path)
+    owner = tmp_path.stat()
+    assert seen == [(tmp_path / ".git", owner.st_uid, owner.st_gid)]
+    assert capsys.readouterr().err == f"specster: gave 2 .git entries back to uid {owner.st_uid}\n"
+
+
+def test_giving_back_nothing_is_not_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("specster.usecases.build_phase.restore_owner", lambda *_: [])
+    give_back(tmp_path)
+    assert capsys.readouterr().err == ""
+
+
+def test_a_git_dir_that_cannot_be_given_back_is_logged_never_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    denied = PermissionError(1, "denied")
+
+    def restore(*_: object) -> list[str]:
+        raise denied
+
+    monkeypatch.setattr("specster.usecases.build_phase.restore_owner", restore)
+    give_back(tmp_path)
+    expected = f"specster: could not give .git back to the workspace owner: {describe(denied)}\n"
+    assert capsys.readouterr().err == expected
+    give_back(tmp_path / "missing")
+    assert "could not give .git back to the workspace owner: FileNotFoundError" in (
+        capsys.readouterr().err
+    )
+
+
+def skill(name: str) -> Skill:
+    return Skill(name, "d", frozenset({"build"}), "body", name, None)
+
+
+def test_the_skill_facts_list_each_skill_once_as_offered_loaded_and_read() -> None:
+    build = SkillBook([], [skill("tdd")], [skill("arch")], [], {"arch"})
+    review = SkillBook([], [skill("tdd"), skill("lint")], [], [], {"arch", "lint"})
+    assert skill_facts([build, review]) == {
+        "skills_available": ["tdd", "arch", "lint"],
+        "skills_inlined": ["tdd", "lint"],
+        "skills_read": ["arch", "lint"],
+    }
