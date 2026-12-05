@@ -7,7 +7,6 @@ import shutil
 import stat
 import sys
 import threading
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -254,9 +253,10 @@ def _freeze(root: Path) -> None:
     Setuid and setgid bits go too, since a slot could set them on its own file before the
     ownership moves to root.
     """
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root):
+        # "." is the directory itself; joining it onto dirpath leaves dirpath.
         for name in [".", *dirnames, *filenames]:
-            path = Path(dirpath) / name if name != "." else Path(dirpath)
+            path = Path(dirpath) / name
             os.chown(path, 0, 0, follow_symlinks=False)
             st = path.lstat()
             if not stat.S_ISLNK(st.st_mode):
@@ -362,13 +362,15 @@ class _Build:
         self._active = 0
         self._lock = threading.Lock()
         slots = range(1, self.cfg.build.max_parallel + 1)
+        # With no slot the first worker would wait for one forever: fail here instead.
+        assert slots, f"max_parallel {self.cfg.build.max_parallel} gives no build slot"
         self._sandboxes = {slot: setup.make_sandbox(slot) for slot in slots}
         self._free: queue.Queue[int] = queue.Queue()
         for slot in slots:
             self._free.put(slot)
         self._final: Sandbox | None = None
         self._aborted = threading.Event()
-        self._corrected: Counter[str] = Counter()
+        self._corrected: set[str] = set()
         self._out_of_time = False
         self._capture = EvidenceCapture(
             CaptureSetup(
@@ -419,7 +421,7 @@ class _Build:
         base: str,
         round_no: int,
         findings: Sequence[Finding],
-        escalated: bool = False,
+        escalated: bool,
     ) -> WorkerResult:
         attributes: dict[str, AttributeValue] = {
             "specster.task.id": task.id,
@@ -447,12 +449,16 @@ class _Build:
         slot = self._free.get()
         with self._lock:
             self._active += 1
-            self.parallel_used = max(self.parallel_used, self._active)
-        enclosure = self.s.scratch / f"w{round_no}-{task.id}{'-escalated' if escalated else ''}"
-        role, model = self._worker_role(escalated)
+        enclosure: Path | None = None
         started = False
         meter: Meter | None = None
+        # Everything after taking the slot is inside the try: a failure that skipped the finally
+        # would keep the slot, and every task still waiting for one would hang.
         try:
+            with self._lock:
+                self.parallel_used = max(self.parallel_used, self._active)
+            enclosure = self.s.scratch / f"w{round_no}-{task.id}{'-escalated' if escalated else ''}"
+            role, model = self._worker_role(escalated)
             sandbox = self._sandboxes[slot]
             tree = self._enclose(sandbox, enclosure, base)
             # Snapshot the task's files before the slot can touch them.
@@ -504,7 +510,8 @@ class _Build:
         finally:
             if meter is not None:
                 meter.close()
-            shutil.rmtree(enclosure, ignore_errors=True)
+            if enclosure is not None:
+                shutil.rmtree(enclosure, ignore_errors=True)
             with self._lock:
                 self._active -= 1
             self._free.put(slot)
@@ -571,21 +578,16 @@ class _Build:
             else:
                 runnable.append(t)
         results = self._pool(runnable, base, round_no, findings, escalate)
-        retry = [
-            t
-            for t, r in zip(runnable, results, strict=True)
-            if t.id not in escalate and self._should_escalate(r)
-        ]
+        # The pool returns one result per task, in order; strict only asserts that.
+        outcomes = list(zip(runnable, results, strict=True))  # pragma: no mutate
+        retry = [t for t, r in outcomes if t.id not in escalate and self._should_escalate(r)]
         # A failed task tries once more from the same base, with the stronger model.
-        again = dict(
-            zip(
-                [t.id for t in retry],
-                self._pool(retry, base, round_no, findings, frozenset(t.id for t in retry)),
-                strict=True,
-            )
-        )
+        retried = self._pool(retry, base, round_no, findings, frozenset(t.id for t in retry))
+        # Same invariant as above.
+        pairs = zip(retry, retried, strict=True)  # pragma: no mutate
+        again = {t.id: result for t, result in pairs}
         model = self.cfg.models.escalation
-        for t, result in zip(runnable, results, strict=True):
+        for t, result in outcomes:
             if model is not None and (t.id in escalate or t.id in again):
                 self.records[t.id].escalated_to = model.model
             self._record(t, again.get(t.id, result))
@@ -611,14 +613,17 @@ class _Build:
                     t,
                     base,
                     round_no,
-                    findings.get(t.id, ()),
+                    # task_block reads findings only for truthiness, so None and () are the same.
+                    findings.get(t.id, ()),  # pragma: no mutate
                     t.id in escalate,
                 )
                 for t in tasks
             ]
             results = [f.result() for f in futures]
         except BaseException:
-            pool.shutdown(wait=True, cancel_futures=True)
+            # A queued task that still ran would see _aborted and return not_started, so
+            # cancelling it is not observable; wait=True is the default.
+            pool.shutdown(wait=True, cancel_futures=True)  # pragma: no mutate
             raise
         pool.shutdown()
         return results
@@ -638,13 +643,17 @@ class _Build:
     def _unfinished(self) -> tuple[Outcome, str] | None:
         records = [self.records[t.id] for t in self.tasks]
         for r in records:
-            cap = budget_cut(r.reason) if r.status == "failed" else None
+            # Only a failed task's reason can hold the budget marker: a skipped task's reason is
+            # built from lowercase task ids and the others carry no marker.
+            cap = budget_cut(r.reason) if r.status == "failed" else None  # pragma: no mutate
             if cap is not None:
                 return "budget_exhausted", f"{r.task.id}: {cap}"
         order: tuple[tuple[Status, Outcome], ...] = (
             ("not_started", "budget_exhausted"),
             ("failed", "failed"),
-            ("skipped", "failed"),
+            # A skipped task always has a failed or unstarted dependency, reported before it;
+            # this row is only the safe default.
+            ("skipped", "failed"),  # pragma: no mutate
         )
         for status, outcome in order:
             for r in records:
@@ -716,7 +725,8 @@ class _Build:
     def _run_review(self, tests: str) -> ReviewResult:
         head = self.git.head(self.integration)
         diff = self.git.diff(self.s.base, head)
-        note = None
+        # review_block reads the note only for truthiness, so None and "" are the same.
+        note = None  # pragma: no mutate
         if len(diff) > DIFF_MAX_CHARS:
             note = f"diff cut to the first {DIFF_MAX_CHARS:,} of {len(diff):,} characters"
             self.truncations.append(note)
@@ -827,11 +837,14 @@ class _Build:
         if not any(r.commits for r in self.records.values()):
             return report("failed", "the tasks changed no files")
         max_rounds = self.cfg.build.max_review_rounds
-        for round_no in range(max_rounds + 1):
+        # The last round always returns, so the extra round of range(max_rounds + 2) is never
+        # reached.
+        for round_no in range(max_rounds + 1):  # pragma: no mutate
             stop = self._stop()
             if stop is not None:
                 return report("budget_exhausted", stop)
-            setup_failed = False
+            # Read only through _test_text, after the final tests that set it, or with no final.
+            setup_failed = False  # pragma: no mutate
             if self.cfg.build.test_command is not None:
                 final, setup_failed = self._final_tests(round_no)
                 stop = self._stop()
@@ -866,15 +879,15 @@ class _Build:
             for f in blocked:
                 named.setdefault(f.task_id, []).append(f)
             # A task the reviewer blocks again after a correction round gets the stronger model.
-            again = frozenset(t for t in named if self._corrected[t] > 0)
+            again = frozenset(named) & self._corrected
             escalate = again if self.cfg.models.escalation is not None else frozenset()
-            for t in named:
-                self._corrected[t] += 1
+            self._corrected.update(named)
             self._run_tasks([t for t in self.tasks if t.id in named], round_no + 1, named, escalate)
             stopped = self._unfinished_or_late()
             if stopped is not None:
                 return report(*stopped)
-        raise AssertionError("unreachable: the last round always returns")
+        # The round numbered max_rounds always returns above.
+        raise AssertionError("unreachable: the last round always returns")  # pragma: no mutate
 
 
 def budget_cut(reason: str) -> str | None:
