@@ -1,3 +1,4 @@
+import contextlib
 import difflib
 import json
 import math
@@ -33,6 +34,8 @@ PAGE_MAX_S = 30.0
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 STATUS_MAX_BYTES = 16
 NO_RESPONSE = "none"
+# Non-blocking, so a FIFO in its place cannot stall the open.
+_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 Side = Literal["base", "head"]
 Viewport = Literal["desktop", "mobile"]
@@ -189,13 +192,10 @@ def wait_ready(
     while clock() - start < timeout_s:
         if not alive():
             return "the server exited before it was ready"
-        try:
-            # Status and headers only: a body that never ends must not stall the poll.
-            with client.stream("GET", url, timeout=2) as response:
-                if response.status_code < 500:
-                    return None
-        except httpx.HTTPError:
-            pass
+        # Status and headers only: a body that never ends must not stall the poll.
+        with contextlib.suppress(httpx.HTTPError), client.stream("GET", url, timeout=2) as response:
+            if response.status_code < 500:
+                return None
         time.sleep(pause)
     return f"not ready after {timeout_s:g} s"
 
@@ -283,6 +283,10 @@ def _missing(side: Side) -> str:
     return f"not captured: see browser-{side}.log"
 
 
+def _unreadable(error: OSError) -> str:
+    return f"unreadable: {error.strerror}"
+
+
 def read_shots(
     outdir: Path, pages: Sequence[EvidencePage], side: Side
 ) -> dict[str, tuple[Shot, ...]]:
@@ -292,7 +296,7 @@ def read_shots(
     except FileNotFoundError:
         dir_fd = None
     except OSError as e:
-        unreadable = f"unreadable: {e.strerror}"
+        unreadable = _unreadable(e)
         return {p.name: tuple(Shot(v, None, unreadable) for v in VIEWPORTS) for p in pages}
     try:
         return {
@@ -311,13 +315,11 @@ def _shot(dir_fd: int | None, name: str, viewport: Viewport, side: Side) -> Shot
     if dir_fd is None:
         return Shot(viewport, None, _missing(side))
     try:
-        # Non-blocking, so a FIFO in its place cannot stall the open.
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        data = _read_regular(dir_fd, name, PNG_MAX_BYTES + 1)
     except FileNotFoundError:
         return Shot(viewport, None, _missing(side))
     except OSError as e:
-        return Shot(viewport, None, f"unreadable: {e.strerror}")
-    data = _read_regular(fd, PNG_MAX_BYTES + 1)
+        return Shot(viewport, None, _unreadable(e))
     if data is None:
         return Shot(viewport, None, "not a regular file")
     if len(data) > PNG_MAX_BYTES:
@@ -327,18 +329,17 @@ def _shot(dir_fd: int | None, name: str, viewport: Viewport, side: Side) -> Shot
     return Shot(viewport, data)
 
 
-def _read_regular(fd: int, limit: int) -> bytes | None:
-    """Up to `limit` bytes of an open file, which it closes; None unless regular with one link."""
+def _read_regular(dir_fd: int, name: str, limit: int) -> bytes | None:
+    """Up to `limit` bytes of `name`, never through a link; None unless regular with one link."""
+    fd = os.open(name, _READ_FLAGS, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
-    except OSError:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read(limit)
+    finally:
         os.close(fd)
-        raise
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
-        os.close(fd)
-        return None
-    with os.fdopen(fd, "rb") as f:
-        return f.read(limit)
 
 
 def _with_status(shot: Shot, dir_fd: int | None, stem: str) -> Shot:
@@ -346,10 +347,9 @@ def _with_status(shot: Shot, dir_fd: int | None, stem: str) -> Shot:
     if dir_fd is None:
         return shot
     try:
-        fd = os.open(f"{stem}.status", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        raw = _read_regular(dir_fd, f"{stem}.status", STATUS_MAX_BYTES + 1)
     except OSError:
         return shot
-    raw = _read_regular(fd, STATUS_MAX_BYTES + 1)
     if raw is None or len(raw) > STATUS_MAX_BYTES:
         return shot
     text = raw.decode("ascii", "replace")

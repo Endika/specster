@@ -993,28 +993,36 @@ def test_a_server_that_dies_within_the_grace_period_has_exited(
     assert pauses == [0.05]
 
 
-def test_read_regular_reads_no_more_than_the_limit(tmp_path: Path) -> None:
+@pytest.fixture
+def folder(tmp_path: Path) -> Iterator[int]:
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    yield fd
+    os.close(fd)
+
+
+def open_descriptors() -> set[Path]:
+    return set(Path("/proc/self/fd").iterdir())
+
+
+def test_read_regular_reads_no_more_than_the_limit(tmp_path: Path, folder: int) -> None:
     (tmp_path / "f").write_bytes(b"0123456789")
-    fd = os.open(tmp_path / "f", os.O_RDONLY)
-    assert _read_regular(fd, 4) == b"0123"
+    assert _read_regular(folder, "f", 4) == b"0123"
 
 
-def test_read_regular_closes_the_file_when_it_cannot_stat_it(
+def test_read_shots_leaves_no_file_open_when_it_cannot_stat_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "f").write_bytes(b"0123456789")
-    fd = os.open(tmp_path / "f", os.O_RDONLY)
+    (tmp_path / "home.desktop.png").write_bytes(png("d"))
 
     def failing_fstat(_fd: int) -> os.stat_result:
-        raise OSError(errno.EIO, "I/O error")
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
 
+    before = open_descriptors()
     with monkeypatch.context() as patch:
         patch.setattr(os, "fstat", failing_fstat)
-        with pytest.raises(OSError):
-            _read_regular(fd, 4)
-    with pytest.raises(OSError) as closed:
-        os.fstat(fd)
-    assert closed.value.errno == errno.EBADF
+        desktop, _ = read_shots(tmp_path, PAGES[:1], "base")["home"]
+    assert desktop == Shot("desktop", None, f"unreadable: {os.strerror(errno.EIO)}")
+    assert open_descriptors() == before
 
 
 def test_read_shots_reads_one_byte_past_each_limit_to_know_it_was_over(
@@ -1024,9 +1032,9 @@ def test_read_shots_reads_one_byte_past_each_limit_to_know_it_was_over(
     (tmp_path / "home.desktop.status").write_text("200")
     limits: list[int] = []
 
-    def spy(fd: int, limit: int) -> bytes | None:
+    def spy(dir_fd: int, name: str, limit: int) -> bytes | None:
         limits.append(limit)
-        return _read_regular(fd, limit)
+        return _read_regular(dir_fd, name, limit)
 
     monkeypatch.setattr(evidence_module, "_read_regular", spy)
     read_shots(tmp_path, PAGES[:1], "base")
