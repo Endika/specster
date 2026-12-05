@@ -999,6 +999,24 @@ def test_read_regular_reads_no_more_than_the_limit(tmp_path: Path) -> None:
     assert _read_regular(fd, 4) == b"0123"
 
 
+def test_read_regular_closes_the_file_when_it_cannot_stat_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "f").write_bytes(b"0123456789")
+    fd = os.open(tmp_path / "f", os.O_RDONLY)
+
+    def failing_fstat(_fd: int) -> os.stat_result:
+        raise OSError(errno.EIO, "I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", failing_fstat)
+        with pytest.raises(OSError):
+            _read_regular(fd, 4)
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
+
+
 def test_read_shots_reads_one_byte_past_each_limit_to_know_it_was_over(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

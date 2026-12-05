@@ -329,7 +329,11 @@ def _shot(dir_fd: int | None, name: str, viewport: Viewport, side: Side) -> Shot
 
 def _read_regular(fd: int, limit: int) -> bytes | None:
     """Up to `limit` bytes of an open file, which it closes; None unless regular with one link."""
-    st = os.fstat(fd)
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
     if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
         os.close(fd)
         return None
