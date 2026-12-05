@@ -1,30 +1,38 @@
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import sys
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NoReturn
 
 import pytest
 
+from specster.agent import attach_usage
 from specster.approved import ApprovedSpec
 from specster.browser import INSTALL_MAX_S, SCRIPT, BrowserEnv, Installer
 from specster.build import (
     BuildConflict,
     BuildSetup,
+    _Build,
     _freeze,
+    _test_text,
     apply_changes,
+    bill_fatal,
+    budget_cut,
     budget_stop,
     commit_changes,
+    install_tools,
     run_build,
 )
 from specster.config import (
+    ALL_PHASES,
     BudgetConfig,
     BuildConfig,
     Config,
@@ -38,14 +46,15 @@ from specster.ledger import Ledger
 from specster.llm.base import ChatModel, ToolCall, ToolResult, ToolSpec, Turn, Usage
 from specster.mise import MiseInstaller
 from specster.pricing import cost_usd
+from specster.prompts import context_block, reviewer_system_prompt, worker_system_prompt
 from specster.repomap import RepoMap
-from specster.sandbox import RunResult, Sandbox, SandboxError
+from specster.sandbox import Identity, RunResult, Sandbox, SandboxError
 from specster.schemas import EvidencePage, EvidenceRequest, PlanTask
-from specster.skills import load_skills
-from specster.workspace import CONFIG_PATH
+from specster.skills import Skill, SkillBook, load_skills
+from specster.worker import WorkerResult
+from specster.workspace import CONFIG_PATH, FILE_MAX_BYTES
 from tests.fakes import ScriptBook, ScriptedModel, make_repo
 from tests.test_approved import T0, human
-from tests.test_sandbox import ROOT_ONLY
 
 PASS = [sys.executable, "-c", "pass"]
 
@@ -65,8 +74,8 @@ def write(path: str, content: str, n: str = "w") -> list[ToolCall]:
     return [ToolCall(n, "write_file", {"path": path, "content": content})]
 
 
-def done(subject: str) -> list[ToolCall]:
-    return [ToolCall("s", "submit_task", {"summary": "ok", "commit_subject": subject})]
+def done(subject: str, summary: str = "ok") -> list[ToolCall]:
+    return [ToolCall("s", "submit_task", {"summary": summary, "commit_subject": subject})]
 
 
 def verdict(v: str, *findings: dict[str, str]) -> list[ToolCall]:
@@ -349,20 +358,42 @@ def test_a_mise_that_cannot_be_installed_is_a_warning_and_skips_the_toolchains(
     ) in report.warnings
 
 
-@ROOT_ONLY
-def test_frozen_toolchains_belong_to_root_with_no_setuid_bit(tmp_path: Path) -> None:
+@dataclass
+class Chowns:
+    calls: list[tuple[Path, int, int, bool]] = field(default_factory=list)
+
+    def __call__(self, path: Path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
+        self.calls.append((Path(path), uid, gid, follow_symlinks))
+
+
+@pytest.fixture
+def chowns(monkeypatch: pytest.MonkeyPatch) -> Chowns:
+    recorded = Chowns()
+    monkeypatch.setattr(os, "chown", recorded)
+    return recorded
+
+
+def test_frozen_toolchains_belong_to_root_with_no_setuid_bit(
+    tmp_path: Path, chowns: Chowns
+) -> None:
     root = tmp_path / "tools"
     (root / "bin").mkdir(parents=True)
+    (root / "bin").chmod(0o2775)
     tool = root / "bin" / "tool"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o6777)
-    (root / "link").symlink_to("/etc/passwd")
-    for path in (root, root / "bin", tool):
-        os.chown(path, 61001, 61001, follow_symlinks=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "inner").write_text("x")
+    outside.chmod(0o777)
+    (root / "out").symlink_to(outside)
+    (root / "dangling").symlink_to(tmp_path / "nowhere")
     _freeze(root)
-    assert tool.stat().st_uid == 0 and stat.S_IMODE(tool.stat().st_mode) == 0o755
-    assert stat.S_IMODE((root / "bin").stat().st_mode) & 0o022 == 0
-    assert Path("/etc/passwd").stat().st_uid == 0 and (root / "link").is_symlink()
+    entries = [root, root / "bin", tool, root / "out", root / "dangling"]
+    assert set(chowns.calls) == {(p, 0, 0, False) for p in entries}
+    assert stat.S_IMODE(tool.stat().st_mode) == 0o755
+    assert stat.S_IMODE((root / "bin").stat().st_mode) == 0o755
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o777
 
 
 def test_a_red_base_stops_the_build_before_any_worker_is_paid(tmp_path: Path) -> None:
@@ -594,6 +625,10 @@ def test_the_budget_stop_names_the_cap_that_was_reached() -> None:
     assert budget_stop(ledger, BudgetConfig(max_usd_per_issue=3.0), 1.5) == (
         "issue budget spent: $3.50 of $3.00"
     )
+    assert budget_stop(ledger, BudgetConfig(max_usd_per_issue=3.0), 1.0) == (
+        "issue budget spent: $3.00 of $3.00"
+    )
+    assert budget_stop(ledger, BudgetConfig(max_usd_per_issue=3.0), 0.5) is None
     assert (
         budget_stop(ledger, BudgetConfig(max_usd_per_build=None, max_usd_per_issue=None), 9) is None
     )
@@ -653,10 +688,18 @@ def test_each_worker_tree_is_a_fresh_repo_in_an_enclosure_and_is_removed_after(
 class SlotSandbox(Sandbox):
     """Records which slot each run used and whether two runs ever shared a slot at once."""
 
-    def __init__(self, slot: int, repo: Path, log: "SlotLog") -> None:
-        super().__init__(None, 60, 20_000, {})
+    def __init__(self, slot: int, repo: Path, log: "SlotLog", output_max: int = 20_000) -> None:
+        super().__init__(None, 60, output_max, {})
         self.slot, self.log = slot, log
         lock(self, repo)
+
+    def hand_over(self, tree: Path, keep_root: Sequence[str] = ()) -> None:
+        self.log.handed.append(tree)
+        super().hand_over(tree, keep_root)
+
+    def new_home(self, parent: Path, name: str) -> Path:
+        self.log.homes.append((parent, name))
+        return super().new_home(parent, name)
 
     def run(
         self, argv: Sequence[str], cwd: Path, home: Path, label: str, reap: bool = True
@@ -665,6 +708,7 @@ class SlotSandbox(Sandbox):
             self.log.active[self.slot] = self.log.active.get(self.slot, 0) + 1
             self.log.shared |= self.log.active[self.slot] > 1
             self.log.runs.append((self.slot, label))
+            self.log.ran.append((list(argv), cwd, home, label))
         try:
             return super().run(argv, cwd, home, label, reap)
         finally:
@@ -677,8 +721,18 @@ class SlotLog:
         self.lock = threading.Lock()
         self.active: dict[int, int] = {}
         self.runs: list[tuple[int, str]] = []
+        self.ran: list[tuple[list[str], Path, Path, str]] = []
+        self.handed: list[Path] = []
+        self.homes: list[tuple[Path, str]] = []
         self.shared = False
         self.made: list[int] = []
+
+    def sandboxes(self, repo: Path, output_max: int = 20_000) -> Callable[[int], Sandbox]:
+        def make(slot: int) -> Sandbox:
+            self.made.append(slot)
+            return SlotSandbox(slot, repo, self, output_max)
+
+        return make
 
 
 def test_workers_and_final_tests_each_hold_a_sandbox_slot_of_their_own(tmp_path: Path) -> None:
@@ -761,8 +815,8 @@ def test_the_reviewer_gets_a_nonce_no_worker_ever_saw(tmp_path: Path) -> None:
     assert report.status == "approved"
     workers = [m.user_text for sessions in book.sessions.values() for m in sessions]
     reviews = [m.user_text for m in reviewer.sessions["<diff-"]]
-    task_nonces = [re.findall(r"<task-([0-9a-f]+) ", u)[0] for u in workers]
-    review_nonces = [re.findall(r"<diff-([0-9a-f]+)>", u)[0] for u in reviews]
+    task_nonces = [re.findall(r"<task-([0-9a-f]{16}) ", u)[0] for u in workers]
+    review_nonces = [re.findall(r"<diff-([0-9a-f]{16})>", u)[0] for u in reviews]
     assert len(task_nonces) == 3 and len(review_nonces) == 2
     assert len(set(task_nonces + review_nonces)) == 5
 
@@ -779,8 +833,9 @@ def test_a_diff_over_the_cap_is_cut_and_reported(tmp_path: Path) -> None:
 
 
 def test_applying_refuses_a_git_path_component(tmp_path: Path) -> None:
-    with pytest.raises(BuildConflict, match=r"sub/\.GIT"):
+    with pytest.raises(BuildConflict) as refused:
         apply_changes(tmp_path, {"sub/.GIT": "gitdir: /x\n"}, {"sub/.GIT": None})
+    assert str(refused.value) == "sub/.GIT: a .git path component"
     assert not (tmp_path / "sub").exists()
 
 
@@ -789,9 +844,11 @@ def test_a_path_the_commit_dropped_is_a_conflict_never_a_silent_loss(tmp_path: P
     other = make_repo(tmp_path / "other", {"o.py": "O = 0\n"})
     (git.repo / "sub").mkdir()
     (git.repo / "sub" / ".git").write_text(f"gitdir: {other.repo / '.git'}\n")
-    changes = {"app.py": "A = 1\n", "sub/x.py": "X = 1\n"}
-    with pytest.raises(BuildConflict, match=r"commit dropped paths: sub/x\.py"):
-        commit_changes(git, git.repo, changes, {"app.py": b"A = 0\n", "sub/x.py": None}, "feat: x")
+    changes = {"app.py": "A = 1\n", "sub/x.py": "X = 1\n", "sub/y.py": "Y = 1\n"}
+    originals = {"app.py": b"A = 0\n", "sub/x.py": None, "sub/y.py": None}
+    with pytest.raises(BuildConflict) as dropped:
+        commit_changes(git, git.repo, changes, originals, "feat: x")
+    assert str(dropped.value) == "commit dropped paths: sub/x.py, sub/y.py"
 
 
 def test_an_unchanged_rewrite_is_not_a_dropped_path(tmp_path: Path) -> None:
@@ -819,6 +876,22 @@ def test_a_fatal_error_stops_the_queued_workers_of_the_level(tmp_path: Path) -> 
     with pytest.raises(SandboxError, match="lock_down"):
         run_build(s)
     assert list(book.sessions) == ['id="a"']
+
+
+def test_a_failure_right_after_taking_a_slot_gives_it_back_and_stops_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = ScriptBook({f'id="{t}"': [[done(f"feat({t}): x")]] for t in "abc"})
+    tasks = [task("a", "app.py"), task("b", "util.py"), task("c", "other.py")]
+    s = setup(tmp_path, tasks, book, ScriptedModel([]), build=BuildConfig(max_parallel=1))
+
+    def broken(*_: object) -> NoReturn:
+        raise RuntimeError("no role")
+
+    monkeypatch.setattr(_Build, "_worker_role", broken)
+    with pytest.raises(RuntimeError) as failed:
+        run_build(s)
+    assert str(failed.value) == "no role" and book.sessions == {}
 
 
 class Fatal(BaseException):
@@ -1070,13 +1143,19 @@ class LateSandbox(Sandbox):
         return res
 
 
-def late_setup(tmp_path: Path, clock: Clock, tasks: list[PlanTask], book: ScriptBook) -> BuildSetup:
+def late_setup(
+    tmp_path: Path,
+    clock: Clock,
+    tasks: list[PlanTask],
+    book: ScriptBook,
+    reviewer: ChatModel | None = None,
+) -> BuildSetup:
     repo = tmp_path / "repo"
     return setup(
         tmp_path,
         tasks,
         book,
-        ScriptedModel([]),
+        reviewer or ScriptedModel([]),
         build=BuildConfig(test_command=PASS, max_minutes=1),
         sandboxes=lambda _slot: LateSandbox(repo, clock),
         time_left=clock.time_left,
@@ -1139,9 +1218,12 @@ def test_the_time_limit_stops_the_reviewer_before_its_next_paid_turn(tmp_path: P
 def test_the_time_limit_stops_after_the_final_tests(tmp_path: Path) -> None:
     clock = Clock("tests final")
     book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
-    report = run_build(late_setup(tmp_path, clock, [task("a", "app.py")], book))
+    reviewer = ScriptedModel([verdict("approve")])
+    report = run_build(late_setup(tmp_path, clock, [task("a", "app.py")], book, reviewer))
     assert report.status == "budget_exhausted" and report.out_of_time and report.commits == 1
     assert report.final_tests is not None and report.review is None
+    assert report.reason == "build time limit reached: build.max_minutes is 1"
+    assert reviewer.sessions_started == 0
 
 
 LOCAL = pytest.mark.block_network(allowed_hosts=["127.0.0.1"])
@@ -1552,3 +1634,836 @@ def test_a_spec_without_pages_installs_no_browser(tmp_path: Path) -> None:
     report = run_build(s)
     assert report.evidence is not None and report.evidence.pages == ()
     assert not report.warnings
+
+
+MODEL = ModelConfig(model="claude-sonnet-5")
+WORKFLOW = ".github/workflows/ci.yml"
+BAD = {"task_id": "a", "file": "app.py", "severity": "important", "description": "A must be 3"}
+
+
+def test_a_budget_marker_is_read_up_to_the_first_semicolon_of_the_first_marker() -> None:
+    assert budget_cut("BudgetSpent: build budget spent: $1.00 of $1.00; 3 turns") == (
+        "build budget spent: $1.00 of $1.00"
+    )
+    assert budget_cut("BudgetSpent: first; BudgetSpent: second") == "first"
+    assert budget_cut("AgentError: something else") is None
+
+
+def run_result(
+    output: str = "",
+    exit_code: int | None = 0,
+    timed_out: bool = False,
+    truncation: str | None = None,
+) -> RunResult:
+    return RunResult(("cmd",), exit_code, output, timed_out, truncation, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("res", "setup_failed", "text"),
+    [
+        (None, False, "No tests were run: build.test_command is not set."),
+        (run_result("out"), False, "exit 0\nout"),
+        (run_result("out", 1, timed_out=True), False, "exit 1 (timed out)\nout"),
+        (run_result("out", truncation="cut"), False, "exit 0\n[cut]\nout"),
+        (
+            run_result("out", 1),
+            True,
+            "The setup command failed, so the tests did not run.\nexit 1\nout",
+        ),
+    ],
+)
+def test_the_reviewer_is_told_exactly_how_the_tests_went(
+    res: RunResult | None, setup_failed: bool, text: str
+) -> None:
+    assert _test_text(res, setup_failed) == text
+
+
+@pytest.mark.parametrize(
+    ("attached", "metered", "turns", "known"),
+    [
+        ((Usage(7, 0, 0, 0), 2), [Usage(100, 50, 0, 20)], 2, True),
+        ((Usage(7, 0, 0, 0), 2), None, 2, True),
+        (None, [Usage(100, 50, 0, 20), Usage(100, 50, 0, 20)], 2, True),
+        (None, [], 0, False),
+        (None, None, 0, False),
+    ],
+    ids=["reported over metered", "reported", "metered", "no turn done", "nothing"],
+)
+def test_a_loop_that_died_is_billed_for_what_it_reported_else_what_it_metered_else_unknown(
+    attached: tuple[Usage, int] | None, metered: list[Usage] | None, turns: int, known: bool
+) -> None:
+    ledger = Ledger({})
+    meter = ledger.meter(MODEL) if metered is not None else None
+    for usage in metered or []:
+        assert meter is not None
+        meter.turn(usage)
+    died = RuntimeError("died")
+    if attached is not None:
+        attach_usage(died, *attached)
+    bill_fatal(ledger, "worker", MODEL, died, meter)
+    billed = ledger.roles()["worker"]
+    expected_in = attached[0].input_tokens if attached else 100 * len(metered or [])
+    assert (billed.turns, billed.input_tokens) == (turns, expected_in)
+    assert (billed.cost_usd is not None) is known
+
+
+@pytest.mark.parametrize(
+    ("path", "allow", "config_path", "why"),
+    [
+        (WORKFLOW, "allow_workflows", CONFIG_PATH, "a workflow file, and build.allow_workflow"),
+        (".github/specster/config.yml", "allow_config", CONFIG_PATH, "Specster's own config"),
+        ("conf/s.yml", "allow_config", "conf/s.yml", "Specster's own configuration"),
+    ],
+)
+def test_workflow_and_config_files_are_applied_and_committed_only_when_allowed(
+    tmp_path: Path, path: str, allow: str, config_path: str, why: str
+) -> None:
+    git = make_repo(tmp_path / "repo", {"app.py": "A = 0\n"})
+    changes, originals = {path: "x\n"}, {path: None}
+    with pytest.raises(BuildConflict) as refused:
+        apply_changes(git.repo, changes, originals, config_path=config_path)
+    assert str(refused.value).startswith(f"{path}: ") and why in str(refused.value)
+    with pytest.raises(BuildConflict, match=re.escape(why)):
+        commit_changes(git, git.repo, changes, originals, "feat: x", config_path=config_path)
+    switches = {"allow_workflows": False, "allow_config": False, allow: True}
+    sha = commit_changes(
+        git, git.repo, changes, originals, "feat: x", config_path=config_path, **switches
+    )
+    assert sha is not None and git.files_in(sha) == {path}
+
+
+def test_a_change_without_an_original_to_check_against_is_a_conflict(tmp_path: Path) -> None:
+    with pytest.raises(BuildConflict) as missing:
+        apply_changes(tmp_path, {"app.py": "A = 1\n"}, {})
+    assert str(missing.value) == "app.py: changed without an original to check against"
+
+
+def test_a_file_that_moved_is_reported_with_its_path_and_the_cause(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("changed\n")
+    with pytest.raises(BuildConflict) as moved:
+        apply_changes(tmp_path, {"app.py": "A = 1\n"}, {"app.py": b"A = 0\n"})
+    assert str(moved.value) == "app.py: changed on the branch since the task's tree was made"
+
+
+def test_a_write_that_is_refused_is_reported_as_the_conflict_itself(tmp_path: Path) -> None:
+    huge = "x" * (FILE_MAX_BYTES + 1)
+    with pytest.raises(BuildConflict) as refused:
+        apply_changes(tmp_path, {"big.txt": huge}, {"big.txt": None})
+    assert str(refused.value) == "big.txt: larger than 2 MB"
+
+
+def test_a_symlink_in_the_tree_is_reported_as_the_conflict_itself(tmp_path: Path) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "pkg").symlink_to(tmp_path)
+    with pytest.raises(BuildConflict) as linked:
+        apply_changes(tree, {"pkg/x.py": "X = 1\n"}, {"pkg/x.py": None})
+    assert str(linked.value) == "pkg/x.py: pkg is a symlink"
+
+
+def test_nothing_is_committed_when_nothing_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = make_repo(tmp_path / "repo", {"app.py": "A = 0\n"})
+
+    def refuse(*_args: object) -> str:
+        raise AssertionError("commit_paths was not expected to run")
+
+    monkeypatch.setattr(git, "commit_paths", refuse)
+    assert commit_changes(git, git.repo, {}, {}, "feat: nothing") is None
+
+
+def test_the_commit_is_listed_from_the_tree_it_was_made_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git = make_repo(tmp_path / "repo", {"app.py": "A = 0\n"})
+    listed: list[tuple[str, Path | None]] = []
+    real = git.files_in
+
+    def files_in(sha: str, tree: Path | None = None) -> set[str]:
+        listed.append((sha, tree))
+        return real(sha, tree)
+
+    monkeypatch.setattr(git, "files_in", files_in)
+    sha = commit_changes(git, git.repo, {"app.py": "A = 1\n"}, {"app.py": b"A = 0\n"}, "feat: a")
+    assert listed == [(sha, git.repo)]
+
+
+class ToolsBox(Sandbox):
+    """A slot with an identity that records what install_tools asks of it and never runs it."""
+
+    def __init__(self, results: Sequence[RunResult] = (), vanish: bool = False) -> None:
+        super().__init__(Identity(61001, 61002), 60, 20_000, {})
+        self.results, self.vanish = list(results), vanish
+        self.handed: list[Path] = []
+        self.homes: list[tuple[Path, str]] = []
+        self.ran: list[tuple[list[str], Path, Path, str, str, int]] = []
+        self.bins: list[str] | None = None
+
+    def hand_over(self, tree: Path, keep_root: Sequence[str] = ()) -> None:
+        self.handed.append(tree)
+
+    def new_home(self, parent: Path, name: str) -> Path:
+        self.homes.append((parent, name))
+        return parent / name
+
+    def run(
+        self, argv: Sequence[str], cwd: Path, home: Path, label: str, reap: bool = True
+    ) -> RunResult:
+        wanted = cwd.parent / "tools.toml"
+        mode = stat.S_IMODE(wanted.stat().st_mode)
+        self.ran.append((list(argv), cwd, home, label, wanted.read_text(), mode))
+        res = self.results.pop(0)
+        if self.vanish and not self.results:
+            shutil.rmtree(cwd.parent)
+        return res
+
+    def use_tools(self, bin_dirs: Sequence[str]) -> None:
+        self.bins = list(bin_dirs)
+
+
+def install_in(
+    tmp_path: Path,
+    box: ToolsBox,
+    others: Sequence[Sandbox] = (),
+    tools: dict[str, str] | None = None,
+) -> tuple[RunResult | None, list[str], Path]:
+    git = make_repo(tmp_path / "repo", {"app.py": "A = 0\n"})
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    truncations: list[str] = []
+    out = install_tools(
+        git,
+        BuildConfig(tools=tools or {"node": "22", "java": "21"}),
+        git.head(),
+        lambda: box,
+        others,
+        scratch,
+        "Specster",
+        truncations,
+        [],
+        provides(Path("/opt/mise")),
+    )
+    return out, truncations, scratch
+
+
+def test_toolchains_are_installed_in_an_enclosure_of_their_own_and_put_on_every_path(
+    tmp_path: Path, chowns: Chowns
+) -> None:
+    scratch = tmp_path / "scratch"
+    tools, enclosure = scratch / "tools", scratch / "tools-install"
+    listing = f"mise WARN old\n{tools}/installs/node/22/bin\n/etc\nrelative/bin\n"
+    box = ToolsBox([run_result(truncation="cut"), run_result(listing, truncation="cut again")])
+    other = ToolsBox()
+    out, truncations, _ = install_in(tmp_path, box, [other])
+    tree, home = enclosure / "tree", enclosure / "home"
+    env = [
+        f"MISE_DATA_DIR={tools}",
+        f"MISE_CACHE_DIR={home}/.cache/mise",
+        f"MISE_STATE_DIR={home}/.local/state/mise",
+        f"MISE_GLOBAL_CONFIG_FILE={enclosure}/tools.toml",
+        f"MISE_TRUSTED_CONFIG_PATHS={tree}",
+        "MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=node,ruby,java,go,bun,deno,erlang,elixir",
+        "MISE_DISABLE_BACKENDS=asdf,vfox",
+        "MISE_YES=1",
+        "MISE_QUIET=1",
+    ]
+    wanted = '[tools]\nnode = "22"\njava = "21"\n'
+    assert out is None and truncations == ["cut", "cut again"]
+    assert box.ran == [
+        (["/usr/bin/env", *env, "/opt/mise", step], tree, home, f"toolchains {step}", wanted, 0o644)
+        for step in ("install", "bin-paths")
+    ]
+    assert box.handed == [tree] and box.homes == [(enclosure, "home")]
+    assert box.bins == other.bins == [f"{tools}/installs/node/22/bin"]
+    assert not enclosure.exists() and stat.S_IMODE(tools.stat().st_mode) == 0o755
+    assert (tools, 61001, 61002, True) in chowns.calls and (tools, 0, 0, False) in chowns.calls
+
+
+@pytest.mark.usefixtures("chowns")
+def test_toolchains_that_fail_to_install_hand_back_the_failed_run(tmp_path: Path) -> None:
+    failed = run_result("no such tool", 1)
+    box, other = ToolsBox([failed]), ToolsBox()
+    out, _, scratch = install_in(tmp_path, box, [other])
+    assert out is failed and box.bins is None and other.bins is None
+    assert not (scratch / "tools-install").exists()
+
+
+@pytest.mark.usefixtures("chowns")
+def test_an_enclosure_that_vanished_is_not_an_error_for_the_toolchains(tmp_path: Path) -> None:
+    out, _, _ = install_in(tmp_path, ToolsBox([run_result(), run_result()], vanish=True))
+    assert out is None
+
+
+@pytest.mark.parametrize(("left", "asked"), [(0.5, [0.5]), (0.0, [])])
+def test_mise_is_installed_while_any_build_time_is_left(
+    tmp_path: Path, left: float, asked: list[float]
+) -> None:
+    git = make_repo(tmp_path / "repo", {"app.py": "A = 0\n"})
+    requested: list[float] = []
+
+    def install_mise(timeout_s: float) -> Path | str:
+        requested.append(timeout_s)
+        return "stop here"
+
+    warnings: list[str] = []
+    out = install_tools(
+        git,
+        BuildConfig(tools={"node": "22"}),
+        git.head(),
+        lambda: ToolsBox(),
+        [],
+        tmp_path,
+        "Specster",
+        [],
+        warnings,
+        install_mise,
+        lambda: left,
+    )
+    assert out is None and requested == asked
+    assert warnings == [
+        "toolchains are declared, but mise could not be installed: "
+        + ("stop here" if asked else "no build time is left")
+    ]
+
+
+def test_an_approved_build_reports_where_it_ran_and_what_it_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(tmp_path, [task("a", "app.py")], book, ScriptedModel([verdict("approve")]))
+    made: list[tuple[Path, str, str | None]] = []
+    add = s.git.add_worktree
+
+    def spy(path: Path, commit: str, branch: str | None = None) -> None:
+        made.append((path, commit, branch))
+        add(path, commit, branch)
+
+    monkeypatch.setattr(s.git, "add_worktree", spy)
+    build = _Build(s)
+    report = build.run()
+    assert made == [(s.scratch / "branch", s.base, "specster/issue-7")]
+    assert report.status == "approved" and report.reason == "" and report.base == s.base
+    assert report.review is not None and report.review.verdict == "approve"
+    assert report.head == s.git.run("rev-parse", "specster/issue-7").strip()
+    assert report.parallel_used == 1 and report.out_of_time is False and build._active == 0
+
+
+def test_a_spent_budget_before_the_first_task_starts_nothing(tmp_path: Path) -> None:
+    book = ScriptBook({'id="a"': [[done("feat(a): set A")]]})
+    cap = 0.5 * TURN_USD
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([]),
+        budget=BudgetConfig(max_usd_per_build=cap),
+    )
+    s.ledger.add("worker", WORKER, Usage(100, 50, 0, 20), 1)
+    report = run_build(s)
+    assert report.status == "budget_exhausted" and report.out_of_time is False
+    assert report.reason == f"a: build budget spent: ${s.ledger.known_cost():.2f} of ${cap:.2f}"
+    assert report.tasks[0].status == "not_started" and book.sessions == {}
+    assert report.parallel_used == 0
+
+
+def test_a_task_that_never_started_reports_an_empty_result(tmp_path: Path) -> None:
+    s = setup(tmp_path, [task("a", "app.py")], ScriptBook({}), ScriptedModel([]))
+    build = _Build(s)
+    build._aborted.set()
+    result = build._attempt(task("a", "app.py"), s.base, 0, (), False)
+    assert result == WorkerResult(
+        "a", "not_started", "the build was aborted", "", "", {}, {}, Usage(), 0, 0, None, []
+    )
+
+
+def test_one_sandbox_is_made_for_each_parallel_slot(tmp_path: Path) -> None:
+    log = SlotLog()
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        build=BuildConfig(max_parallel=3),
+        sandboxes=log.sandboxes(tmp_path / "repo"),
+    )
+    assert run_build(s).status == "approved" and log.made == [1, 2, 3]
+
+
+def test_a_build_with_a_fraction_of_a_second_left_is_not_out_of_time(tmp_path: Path) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        time_left=lambda: 0.5,
+    )
+    report = run_build(s)
+    assert report.status == "approved" and report.out_of_time is False
+
+
+@pytest.mark.parametrize(
+    ("origin", "plan_text"),
+    [("issue", "The approved spec"), ("pull_request", "The review comments on the pull request")],
+)
+def test_the_prompts_follow_the_skills_the_tests_and_the_origin_of_the_build(
+    tmp_path: Path, origin: Literal["issue", "pull_request"], plan_text: str
+) -> None:
+    def skills(name: str) -> SkillBook:
+        inline = Skill(f"{name}-rules", "d", frozenset(ALL_PHASES), f"{name} body", "repo", None)
+        lazy = Skill(f"{name}-howto", f"{name} desc", frozenset(ALL_PHASES), "x", "repo", None)
+        return SkillBook([inline, lazy], [inline], [lazy], [])
+
+    built, reviewed = skills("build"), skills("review")
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    reviewer = ScriptedModel([verdict("approve")])
+    s = setup(tmp_path, [task("a", "app.py")], book, reviewer, build=BuildConfig(test_command=PASS))
+    s = replace(s, build_skills=built, review_skills=reviewed, origin=origin)
+    assert run_build(s).status == "approved"
+    worker = book.sessions['id="a"'][0]
+    assert worker.system == worker_system_prompt(s.persona, built.on_demand, True, origin)
+    assert worker.context == context_block(s.repo_map, built.inline)
+    assert f"{plan_text} this task belongs to:" in worker.user_text
+    assert reviewer.system == reviewer_system_prompt(s.persona, reviewed.on_demand, True, origin)
+    assert reviewer.context == context_block(s.repo_map, reviewed.inline)
+    assert reviewer.user_text.startswith(f"{plan_text}:\n")
+
+
+def test_the_final_tests_of_each_round_run_in_an_enclosure_of_their_own(
+    tmp_path: Path, spans: Callable[[], list[Any]]
+) -> None:
+    log = SlotLog()
+    setup_cmd = [sys.executable, "-c", "print('s')"]
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        build=BuildConfig(setup_command=setup_cmd, test_command=PASS),
+        sandboxes=log.sandboxes(tmp_path / "repo"),
+        gate_base=True,
+    )
+    spans()
+    assert run_build(s).status == "approved"
+    for tag in ("base", "0"):
+        enclosure = s.scratch / f"final-{tag}"
+        assert (enclosure, "home") in log.homes and enclosure / "tree" in log.handed
+        assert (setup_cmd, enclosure / "tree", enclosure / "home", "setup final") in log.ran
+        assert (PASS, enclosure / "tree", enclosure / "home", "tests final") in log.ran
+    attributes = [dict(sp.attributes or {}) for sp in spans() if sp.name == "final_tests"]
+    assert attributes == [{}, {"specster.round": 0}]
+
+
+def test_a_tree_that_cannot_be_handed_over_never_bills_a_worker(tmp_path: Path) -> None:
+    class RefusesHandOver(Sandbox):
+        def hand_over(self, tree: Path, keep_root: Sequence[str] = ()) -> None:
+            raise SandboxError("refusing to hand over a symlink")
+
+    book = ScriptBook({'id="a"': [[done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([]),
+        sandboxes=lambda _slot: lock(RefusesHandOver(None, 60, 20_000, {}), tmp_path / "repo"),
+    )
+    with pytest.raises(SandboxError, match="refusing to hand over"):
+        run_build(s)
+    assert s.ledger.roles() == {} and s.ledger.cost() == 0.0
+
+
+def boom_with_usage(*_args: object) -> object:
+    died = RuntimeError("boom")
+    attach_usage(died, Usage(300, 0, 0, 0), 4)
+    raise died
+
+
+@pytest.mark.parametrize(("target", "role"), [("run_worker", "worker"), ("run_review", "reviewer")])
+def test_a_loop_that_dies_with_its_usage_is_billed_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, role: str
+) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(tmp_path, [task("a", "app.py")], book, ScriptedModel([]))
+    monkeypatch.setattr(f"specster.build.{target}", boom_with_usage)
+    with pytest.raises(RuntimeError, match="boom"):
+        run_build(s)
+    billed = s.ledger.roles()[role]
+    assert (billed.turns, billed.input_tokens) == (4, 300) and billed.cost_usd is not None
+
+
+def escalating_build(tmp_path: Path, log: SlotLog) -> tuple[BuildSetup, ScriptBook, ScriptBook]:
+    book = ScriptBook(
+        {'id="a"': [never_submits(), [write("app.py", "A = 2\n"), done("fix(a): set A to 2")]]}
+    )
+    stronger = ScriptBook(
+        {
+            'id="a"': [
+                [write("app.py", "A = 1\n"), done("feat(a): set A")],
+                [write("app.py", "A = 3\n"), done("fix(a): set A to 3")],
+            ]
+        }
+    )
+    reviewer = ScriptedModel([verdict("changes", BAD), verdict("changes", BAD), verdict("approve")])
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        reviewer,
+        escalation=stronger,
+        sandboxes=log.sandboxes(tmp_path / "repo"),
+    )
+    return s, book, stronger
+
+
+def test_a_blocked_task_goes_to_the_stronger_model_from_its_second_correction(
+    tmp_path: Path,
+) -> None:
+    s, book, stronger = escalating_build(tmp_path, SlotLog())
+    report = run_build(s)
+    assert report.status == "approved" and report.reason == "" and report.review_rounds == 2
+    assert len(book.sessions['id="a"']) == 2 and len(stronger.sessions['id="a"']) == 2
+    assert subjects(s.git, s.base) == ["feat(a): set A", "fix(a): set A to 2", "fix(a): set A to 3"]
+    assert report.tasks[0].escalated_to == "claude-opus-5-5"
+    assert "A must be 3" in stronger.sessions['id="a"'][1].user_text
+
+
+def test_each_attempt_of_a_task_works_in_an_enclosure_named_for_its_round_and_model(
+    tmp_path: Path,
+) -> None:
+    log = SlotLog()
+    s, _, _ = escalating_build(tmp_path, log)
+    run_build(s)
+    enclosures = [parent.name for parent, _ in log.homes if parent.name.startswith("w")]
+    assert enclosures == ["w0-a", "w0-a-escalated", "w1-a", "w2-a-escalated"]
+    trees = [path for path in log.handed if path.name == "tree"]
+    assert [tree.parent.name for tree in trees] == enclosures
+    assert [name for _, name in log.homes] == ["home"] * 4
+
+
+def test_a_task_blocked_twice_without_an_escalation_model_stays_on_the_worker(
+    tmp_path: Path,
+) -> None:
+    book = ScriptBook(
+        {
+            'id="a"': [
+                [write("app.py", "A = 1\n"), done("feat(a): set A")],
+                [write("app.py", "A = 2\n"), done("fix(a): set A to 2")],
+                [write("app.py", "A = 3\n"), done("fix(a): set A to 3")],
+            ]
+        }
+    )
+    reviewer = ScriptedModel([verdict("changes", BAD), verdict("changes", BAD), verdict("approve")])
+    report = run_build(setup(tmp_path, [task("a", "app.py")], book, reviewer))
+    assert report.status == "approved" and report.tasks[0].escalated_to is None
+    assert len(book.sessions['id="a"']) == 3
+
+
+@pytest.mark.parametrize("missing", ["factory", "model"])
+def test_a_failed_task_is_retried_only_with_both_an_escalation_model_and_its_factory(
+    tmp_path: Path, missing: str
+) -> None:
+    stronger = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        ScriptBook({'id="a"': [never_submits()]}),
+        ScriptedModel([]),
+        escalation=stronger,
+    )
+    if missing == "factory":
+        s = replace(s, make_escalation=None)
+    else:
+        models = s.cfg.models.model_copy(update={"escalation": None})
+        s = replace(s, cfg=s.cfg.model_copy(update={"models": models}))
+    report = run_build(s)
+    assert report.status == "failed" and report.tasks[0].escalated_to is None
+    assert stronger.sessions == {}
+
+
+def test_a_correction_round_keeps_the_first_summary_and_falls_back_to_a_fix_subject(
+    tmp_path: Path,
+) -> None:
+    unusable = [ToolCall("s", "submit_task", {"summary": "second", "commit_subject": "nope"})]
+    book = ScriptBook(
+        {
+            'id="a"': [
+                [write("app.py", "A = 1\n"), done("feat(a): set A", "first")],
+                [write("app.py", "A = 2\n") + unusable],
+            ]
+        }
+    )
+    reviewer = ScriptedModel([verdict("changes", BAD), verdict("approve")])
+    s = setup(tmp_path, [task("a", "app.py")], book, reviewer)
+    report = run_build(s)
+    assert report.tasks[0].summary == "first"
+    assert subjects(s.git, s.base) == ["feat(a): set A", "fix(a): address review findings"]
+
+
+def test_a_task_names_every_dependency_that_did_not_finish(tmp_path: Path) -> None:
+    book = ScriptBook({'id="a"': [never_submits()], 'id="b"': [never_submits()]})
+    tasks = [task("a", "app.py"), task("b", "util.py"), task("c", "other.py", ["a", "b"])]
+    report = run_build(setup(tmp_path, tasks, book, ScriptedModel([])))
+    assert report.tasks[2].status == "skipped"
+    assert report.tasks[2].reason == "depends on a, b, which did not finish"
+
+
+def test_a_build_that_ran_out_of_budget_unstarted_tasks_ends_budget_exhausted(
+    tmp_path: Path,
+) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    tasks = [task("a", "app.py"), task("b", "util.py", ["a"])]
+    cap = 1.5 * TURN_USD
+    s = setup(tmp_path, tasks, book, ScriptedModel([]), budget=BudgetConfig(max_usd_per_build=cap))
+    report = run_build(s)
+    assert report.status == "budget_exhausted"
+    assert report.reason == f"b: build budget spent: ${s.ledger.known_cost():.2f} of ${cap:.2f}"
+
+
+def test_a_build_spent_by_its_last_task_never_starts_the_review(tmp_path: Path) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    reviewer = ScriptedModel([verdict("approve")])
+    cap = 1.5 * TURN_USD
+    s = setup(
+        tmp_path, [task("a", "app.py")], book, reviewer, budget=BudgetConfig(max_usd_per_build=cap)
+    )
+    report = run_build(s)
+    assert report.status == "budget_exhausted" and report.commits == 1
+    assert report.reason == f"build budget spent: ${s.ledger.known_cost():.2f} of ${cap:.2f}"
+    assert reviewer.sessions_started == 0
+
+
+def test_a_correction_round_that_fails_ends_the_build_without_another_review(
+    tmp_path: Path,
+) -> None:
+    book = ScriptBook(
+        {'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")], never_submits()]}
+    )
+    reviewer = ScriptedModel([verdict("changes", BAD)])
+    report = run_build(setup(tmp_path, [task("a", "app.py")], book, reviewer))
+    assert report.status == "failed" and report.reason.startswith("a: ")
+    assert len(reviewer.received) == 1
+
+
+def test_tasks_that_change_nothing_fail_the_build_with_no_final_tests(tmp_path: Path) -> None:
+    book = ScriptBook({'id="a"': [[done("feat(a): nothing yet")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([]),
+        build=BuildConfig(test_command=PASS),
+        gate_base=True,
+    )
+    report = run_build(s)
+    assert report.status == "failed" and report.reason == "the tasks changed no files"
+    assert report.final_tests is None
+
+
+@pytest.mark.parametrize("origin", ["issue", "pull_request"])
+@pytest.mark.parametrize("setup_fails", [True, False])
+def test_a_red_base_names_what_failed_and_whose_fix_it_is(
+    tmp_path: Path, origin: Literal["issue", "pull_request"], setup_fails: bool
+) -> None:
+    fail = [sys.executable, "-c", "raise SystemExit(4)"]
+    build = (
+        BuildConfig(setup_command=fail, test_command=PASS)
+        if setup_fails
+        else BuildConfig(test_command=fail)
+    )
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        ScriptBook({}),
+        ScriptedModel([]),
+        build,
+        gate_base=True,
+    )
+    report = run_build(replace(s, origin=origin))
+    what = "setup_command fails" if setup_fails else "tests fail"
+    where, about = (
+        ("the base commit", "this issue is")
+        if origin == "issue"
+        else ("the pull request's head", "the review is")
+    )
+    assert report.status == "failed" and report.reason == (
+        f"the {what} on {where}, before any task ran: fix that first, or set "
+        f"build.allow_failing_base: true if {about} about fixing it"
+    )
+
+
+def test_a_setup_that_fails_in_the_final_tree_is_told_to_the_reviewer_and_not_approved(
+    tmp_path: Path,
+) -> None:
+    fails_in_the_final_tree = [
+        sys.executable,
+        "-c",
+        "import os, sys; sys.exit('final-' in os.getcwd())",
+    ]
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    reviewer = ScriptedModel([verdict("approve")])
+    build = BuildConfig(setup_command=fails_in_the_final_tree, test_command=PASS)
+    report = run_build(setup(tmp_path, [task("a", "app.py")], book, reviewer, build))
+    assert "The setup command failed, so the tests did not run.\nexit 1" in reviewer.user_text
+    assert report.status == "not_approved" and report.final_tests is not None
+    assert report.final_tests.exit_code == 1
+    assert report.reason == "tests fail on the branch and the reviewer named no task to fix"
+
+
+@pytest.mark.parametrize(
+    ("build", "evidence", "installs"),
+    [
+        (BuildConfig(setup_command=PASS, tools={"node": "22"}), (), True),
+        (BuildConfig(preview=preview_for(1), tools={"node": "22"}), (), False),
+        (BuildConfig(tools={"node": "22"}), EVIDENCE, False),
+    ],
+    ids=["setup command", "preview without requests", "requests without preview"],
+)
+def test_toolchains_are_installed_only_for_a_command_or_a_preview_with_requests(
+    tmp_path: Path, build: BuildConfig, evidence: Sequence[EvidenceRequest], installs: bool
+) -> None:
+    asked: list[float] = []
+
+    def install_mise(timeout_s: float) -> Path | str:
+        asked.append(timeout_s)
+        return "stop here"
+
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        build,
+        evidence=evidence,
+        install_mise=install_mise,
+    )
+    run_build(s)
+    assert bool(asked) is installs
+
+
+@LOCAL
+def test_truncated_output_of_every_command_a_build_runs_is_reported(tmp_path: Path) -> None:
+    def loud(letter: str) -> list[str]:
+        return [sys.executable, "-c", f"print({letter!r} * 200)"]
+
+    port = free_port()
+    serve = [sys.executable, "-c", "raise SystemExit(3)"]
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        build=BuildConfig(
+            setup_command=loud("s"),
+            test_command=loud("t"),
+            tools={"node": "22"},
+            preview=preview_for(port, serve),
+            max_review_rounds=0,
+        ),
+        sandboxes=SlotLog().sandboxes(tmp_path / "repo", output_max=50),
+        evidence=EVIDENCE,
+        install_mise=provides(fake_mise(tmp_path)),
+    )
+    report = run_build(s)
+    assert report.status == "approved"
+    labels = sorted(str(t).split(":")[0] for t in report.truncations)
+    ran = ["toolchains bin-paths", "setup a", "tests a", "setup final", "tests final"]
+    assert labels == sorted([*ran, "setup base", "setup head"])
+
+
+def test_every_enclosure_of_a_build_is_removed_tolerating_one_that_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    removed: list[tuple[str, object]] = []
+    real = shutil.rmtree
+
+    def rmtree(path: Path, ignore_errors: bool = False, **kwargs: Any) -> None:
+        removed.append((Path(path).name, ignore_errors))
+        real(path, ignore_errors=ignore_errors, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(
+        tmp_path,
+        [task("a", "app.py")],
+        book,
+        ScriptedModel([verdict("approve")]),
+        build=BuildConfig(test_command=PASS, tools={"node": "22"}),
+        install_mise=provides(fake_mise(tmp_path)),
+    )
+    assert run_build(s).status == "approved"
+    assert {"tools-install", "w0-a", "final-0"} <= {name for name, _ in removed}
+    assert all(ignore is True for _, ignore in removed)
+
+
+def test_workers_may_write_workflow_and_config_files_when_the_build_allows_it(
+    tmp_path: Path,
+) -> None:
+    config = ".github/specster/config.yml"
+    plan = PlanTask(id="a", title="A", description="d", files=[WORKFLOW, config], acceptance=["x"])
+    calls = (
+        write(WORKFLOW, "on: push\n", "w1") + write(config, "x: 1\n", "w2") + done("ci(a): add it")
+    )
+    s = setup(
+        tmp_path,
+        [plan],
+        ScriptBook({'id="a"': [[calls]]}),
+        ScriptedModel([verdict("approve")]),
+        build=BuildConfig(allow_workflow_changes=True, allow_config_changes=True),
+    )
+    assert run_build(s).status == "approved"
+    committed = s.git.run("show", "--name-only", "--format=", "specster/issue-7")
+    assert set(committed.split()) == {WORKFLOW, config}
+
+
+def test_a_worker_may_not_write_the_configured_config_path(tmp_path: Path) -> None:
+    plan = PlanTask(
+        id="a", title="A", description="d", files=["conf/s.yml", "app.py"], acceptance=["x"]
+    )
+    calls = write("conf/s.yml", "x\n", "w1") + write("app.py", "A = 1\n", "w2")
+    calls += done("feat(a): go")
+    s = setup(
+        tmp_path, [plan], ScriptBook({'id="a"': [[calls]]}), ScriptedModel([verdict("approve")])
+    )
+    report = run_build(replace(s, config_path="conf/s.yml"))
+    assert report.status == "approved"
+    assert s.git.run("show", "--name-only", "--format=", "specster/issue-7") == "app.py\n"
+
+
+def test_the_commit_refuses_the_configured_config_path_whoever_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = setup(tmp_path, [task("a", "app.py")], ScriptBook({}), ScriptedModel([]))
+    originals: dict[str, bytes | None] = {"conf/s.yml": None}
+    changes = {"conf/s.yml": "x\n"}
+    finished = WorkerResult(
+        "a", "done", "", "ok", "feat(a): x", changes, originals, Usage(), 1, 0, None, []
+    )
+    monkeypatch.setattr("specster.build.run_worker", lambda *_args: finished)
+    with pytest.raises(BuildConflict, match="allow_config_changes is off"):
+        run_build(replace(s, config_path="conf/s.yml"))
+
+
+def test_the_reviewer_sees_short_shas_and_not_the_excluded_files(tmp_path: Path) -> None:
+    read = [ToolCall("r", "read_file", {"path": "vendor/x.py"})]
+    reviewer = ScriptedModel([read, verdict("approve")])
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(tmp_path, [task("a", "app.py")], book, reviewer, files={"vendor/x.py": "V = 0\n"})
+    assert run_build(s).status == "approved"
+    sha = s.git.run("rev-parse", "specster/issue-7").strip()
+    assert f"- a {sha[:7]}: feat(a): set A\n" in reviewer.user_text
+    refused = reviewer.received[1][0]
+    assert refused.is_error and "ignored path" in refused.content
+
+
+def test_a_diff_exactly_at_the_cap_is_not_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    book = ScriptBook({'id="a"': [[write("app.py", "A = 1\n"), done("feat(a): set A")]]})
+    s = setup(tmp_path, [task("a", "app.py")], book, ScriptedModel([verdict("approve")]))
+    monkeypatch.setattr(s.git, "diff", lambda _base, _head: "d" * 150_000)
+    assert run_build(s).truncations == []
