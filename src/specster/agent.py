@@ -342,7 +342,8 @@ def run_agent(
     ws: Workspace,
     skills: SkillBook,
     max_turns: int,
-    max_questions: int = 5,
+    # QuestionsResult already caps questions at 5, so a higher default could never be reached.
+    max_questions: int = 5,  # pragma: no mutate
     *,
     revision: bool = False,
     preview: bool = False,
