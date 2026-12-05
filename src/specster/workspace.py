@@ -109,13 +109,8 @@ class Workspace:
         if not target.is_dir():
             raise ToolError(f"{path}: not a directory")
         prefix = "" if target == self.root else target.relative_to(self.root).as_posix() + "/"
-        entries = sorted(
-            {
-                f[len(prefix) :].split("/", 1)[0] + ("/" if "/" in f[len(prefix) :] else "")
-                for f in self.files()
-                if f.startswith(prefix)
-            }
-        )
+        below = (f[len(prefix) :] for f in self.files() if f.startswith(prefix))
+        entries = sorted({head + slash for head, slash, _ in (f.partition("/") for f in below)})
         if len(entries) > LIST_MAX_ENTRIES:
             where = prefix.rstrip("/") or "."
             note = f"list {where}: {LIST_MAX_ENTRIES} of {len(entries)} entries shown"
@@ -240,14 +235,15 @@ class TaskWorkspace(Workspace):
     @staticmethod
     def _refused(path: str, name: str, dir_fd: int, e: OSError, kind: str) -> ToolError:
         try:
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            # os.stat reads follow_symlinks as a bool, so None means False.
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)  # pragma: no mutate
         except OSError:
             return ToolError(f"{path}: {name}: {type(e).__name__}")
         if stat.S_ISLNK(st.st_mode):
             return ToolError(f"{path}: {name} is a symlink")
         return ToolError(f"{path}: {name} is not a {kind}")
 
-    def _parent(self, path: str, rel: str, create: bool) -> int | None:
+    def _parent(self, path: str, rel: str, create: bool = False) -> int | None:
         fd = os.open(self.root, _DIR_FLAGS)
         try:
             for name in rel.split("/")[:-1]:
@@ -271,10 +267,10 @@ class TaskWorkspace(Workspace):
         return fd
 
     def _read(self, path: str, rel: str) -> bytes | None:
-        parent = self._parent(path, rel, create=False)
+        parent = self._parent(path, rel)
         if parent is None:
             return None
-        name = rel.rsplit("/", 1)[-1]
+        name = rel.rpartition("/")[2]
         try:
             try:
                 fd = os.open(name, os.O_RDONLY | _FILE_FLAGS, dir_fd=parent)
@@ -295,7 +291,7 @@ class TaskWorkspace(Workspace):
             raise ToolError(f"{path}: larger than 2 MB")
         parent = self._parent(path, rel, create=True)
         assert parent is not None
-        name = rel.rsplit("/", 1)[-1]
+        name = rel.rpartition("/")[2]
         existed = True
         try:
             try:
@@ -359,4 +355,4 @@ class TaskWorkspace(Workspace):
         n = text.count(old)
         if n != 1:
             raise ToolError(f"{path}: old text found {n} times; it must match exactly once")
-        return self._write(path, rel, text.replace(old, new, 1))
+        return self._write(path, rel, text.replace(old, new))
