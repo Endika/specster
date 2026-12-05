@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from specster.evidence import EvidenceRun
 from specster.render.common import RenderContext, _code, _Cuts, _fit, _l, _prose
-from specster.render.evidence import evidence_section
+from specster.render.evidence import changed_items, evidence_section
 from specster.render.spec import _evidence
 from specster.schemas import EvidencePlan
 
@@ -56,8 +56,7 @@ def render_pull_evidence(view: PullEvidenceView, ctx: RenderContext) -> str:
         body.append(lab["evidence_pull_next"].format(label=view.label))
         return body
 
-    sizes = {
-        "evidence": sum(1 for i in run.items if i.changed) if run is not None else 0,
-        "pages": len(run.pages) if run is not None else 0,
-    }
+    sizes = (
+        {"evidence": len(changed_items(run)), "pages": len(run.pages)} if run is not None else {}
+    )
     return _fit(ctx, make, sizes)

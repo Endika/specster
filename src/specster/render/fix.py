@@ -109,11 +109,9 @@ def render_fix(view: FixView, ctx: RenderContext) -> str:
         body.append(lab[nxt].format(label=view.label))
         return body
 
-    sizes = {
-        "findings": len(pending),
-        "unapplied": len(view.rows),
-        "rows": len(report.tasks) if report is not None else 0,
-    }
+    sizes = {"findings": len(pending), "unapplied": len(view.rows)}
+    if report is not None:
+        sizes["rows"] = len(report.tasks)
     return _fit(ctx, make, sizes, view.marker)
 
 

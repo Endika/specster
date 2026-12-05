@@ -61,8 +61,7 @@ def defang(text: str) -> str:
 
 def fence(text: str, info: str = "") -> str:
     text = defang(text)
-    longest = max((len(m) for m in re.findall(r"`+", text)), default=0)
-    ticks = "`" * max(3, longest + 1)
+    ticks = "`" * max([3, *(len(m) + 1 for m in re.findall(r"`+", text))])
     return f"{ticks}{info}\n{text}\n{ticks}"
 
 
@@ -133,7 +132,9 @@ def _header(ctx: RenderContext) -> list[str]:
     return [f"{img}**{ctx.persona.name}**", ""]
 
 
-def _closing(ctx: RenderContext, generated: str) -> list[str]:
+def _closing(ctx: RenderContext, generated: str | None) -> list[str]:
+    if generated is None:
+        return []
     mode = ctx.persona.closing_line
     if mode == "fixed":
         # The owner's own words from the config: mentions in it are meant.
@@ -148,7 +149,7 @@ def _hidden(ctx: RenderContext) -> tuple[list[str], int]:
     cut = 0
     if ctx.hidden:
         title = f"{_l(ctx)['hidden']} ({len(ctx.hidden)})"
-        out += [f"{HIDDEN_OPEN}<summary>{title}</summary>", ""]
+        out = [f"{HIDDEN_OPEN}<summary>{title}</summary>", ""]
         room = HIDDEN_SECTION_MAX
         for item in ctx.hidden:
             keep = min(len(item.content), HIDDEN_ITEM_MAX, room)
@@ -240,7 +241,8 @@ def _footer(ctx: RenderContext) -> list[str]:
     ]
 
 
-def _wrap(ctx: RenderContext, body: list[str], closing: str) -> str:
+def _wrap(ctx: RenderContext, body: list[str], closing: str | None = None) -> str:
+    """The comment around `body`; the persona's closing line only when `closing` is given."""
     hidden, cut = _hidden(ctx)
     if cut:
         note = f"hidden content: {cut} characters not shown"
@@ -248,10 +250,6 @@ def _wrap(ctx: RenderContext, body: list[str], closing: str) -> str:
         ctx = replace(ctx, metrics=m.model_copy(update={"truncations": [*m.truncations, note]}))
     lines = _header(ctx) + body + [""] + hidden + _closing(ctx, closing) + _footer(ctx)
     return "\n".join(lines)
-
-
-def _no_closing(ctx: RenderContext) -> RenderContext:
-    return replace(ctx, persona=ctx.persona.model_copy(update={"closing_line": "off"}))
 
 
 def _bullets(items: Sequence[str]) -> list[str]:
@@ -344,4 +342,4 @@ def _build_wrap(ctx: RenderContext, body: list[str], notes: Sequence[str]) -> st
     if notes:
         m = ctx.metrics
         ctx = replace(ctx, metrics=m.model_copy(update={"truncations": [*m.truncations, *notes]}))
-    return _wrap(_no_closing(ctx), body, "")
+    return _wrap(ctx, body)
