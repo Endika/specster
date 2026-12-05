@@ -197,10 +197,9 @@ class SpecPhase:
     def _snapshot(self) -> datetime:
         run = self.run
         labels, n = run.cfg.labels, run.number
-        at: datetime | None = None
-        if self.trigger.kind == "labeled" and run.cfg.trust.snapshot_at_label:
-            at = run.tracker.label_applied_at(n, labels.spec)
-        snapshot = at or self.clock()
+        labeled = self.trigger.kind == "labeled" and run.cfg.trust.snapshot_at_label
+        applied = run.tracker.label_applied_at(n, labels.spec) if labeled else None
+        snapshot = applied or self.clock()
         edited = run.tracker.body_edited_at(n)
         if edited is not None and edited > snapshot:
             raise Failure(

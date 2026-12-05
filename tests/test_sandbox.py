@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
 import signal
 import stat
@@ -157,9 +158,93 @@ def test_the_command_starts_with_sigpipe_and_sigxfsz_not_ignored(tmp_path: Path)
     assert res.ok and not ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1))
 
 
-def test_the_limits_wrapper_refuses_a_malformed_call() -> None:
-    assert sandbox_exec.main(["1024", "--", "true"]) == 2
+MALFORMED = [["1024", "--", "true"], ["1", "2", "--"], ["1", "2", "x", "true"]]
+
+
+@pytest.mark.parametrize("args", MALFORMED)
+def test_the_limits_wrapper_refuses_a_malformed_call(
+    args: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A wrapper that let it through would really exec and replace the test process.
+    calls = Syscalls(monkeypatch, resource.RLIM_INFINITY, None)
+    assert sandbox_exec.main(args) == 2
+    assert capsys.readouterr().err == sandbox_exec.USAGE + "\n"
+    assert calls.limits == [] and calls.execs == []
+
+
+def test_the_limits_wrapper_refuses_a_non_numeric_limit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = Syscalls(monkeypatch, resource.RLIM_INFINITY, None)
     assert sandbox_exec.main(["x", "512", "--", "true"]) == 126
+    assert capsys.readouterr().err == (
+        "sandbox_exec: could not apply the limits: invalid literal for int() with base 10: 'x'\n"
+    )
+    assert calls.limits == [] and calls.execs == []
+
+
+class Syscalls:
+    """The process-wide calls the wrapper makes, recorded instead of made."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, hard: int, exec_error: OSError | None):
+        self.hard_asked: list[int] = []
+        self.limits: list[tuple[int, tuple[int, int]]] = []
+        self.signals: list[tuple[int, Any]] = []
+        self.execs: list[tuple[str, list[str]]] = []
+
+        def getrlimit(which: int) -> tuple[int, int]:
+            self.hard_asked.append(which)
+            return 0, hard
+
+        def execvp(file: str, argv: list[str]) -> None:
+            self.execs.append((file, argv))
+            if exec_error:
+                raise exec_error
+
+        monkeypatch.setattr(resource, "getrlimit", getrlimit)
+        monkeypatch.setattr(resource, "setrlimit", lambda w, v: self.limits.append((w, v)))
+        monkeypatch.setattr(signal, "signal", lambda s, h: self.signals.append((s, h)))
+        monkeypatch.setattr(os, "execvp", execvp)
+
+
+def test_the_limits_wrapper_applies_the_limits_resets_the_signals_and_execs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = Syscalls(monkeypatch, resource.RLIM_INFINITY, None)
+    sandbox_exec.main(["1000", "20", "--", "echo", "hi"])
+    rl = resource
+    assert calls.hard_asked == [rl.RLIMIT_FSIZE, rl.RLIMIT_NPROC]
+    assert calls.limits == [
+        (rl.RLIMIT_FSIZE, (1000, 1000)),
+        (rl.RLIMIT_NPROC, (20, 20)),
+        (rl.RLIMIT_CORE, (0, 0)),
+    ]
+    assert calls.signals == [
+        (signal.SIGPIPE, signal.SIG_DFL),
+        (signal.SIGXFSZ, signal.SIG_DFL),
+    ]
+    assert calls.execs == [("echo", ["echo", "hi"])]
+
+
+def test_the_limits_wrapper_reports_a_command_that_cannot_start(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    Syscalls(monkeypatch, resource.RLIM_INFINITY, FileNotFoundError("no such"))
+    assert sandbox_exec.main(["1", "2", "--", "nope"]) == 127
+    assert capsys.readouterr().err == "FileNotFoundError: no such\n"
+
+
+@pytest.mark.parametrize(
+    ("hard", "asked", "applied"),
+    [(100, 500, 100), (100, 50, 50), (resource.RLIM_INFINITY, 500, 500)],
+)
+def test_a_limit_is_never_raised_above_the_hard_one(
+    monkeypatch: pytest.MonkeyPatch, hard: int, asked: int, applied: int
+) -> None:
+    calls = Syscalls(monkeypatch, hard, None)
+    sandbox_exec._cap(resource.RLIMIT_NPROC, asked)
+    assert calls.hard_asked == [resource.RLIMIT_NPROC]
+    assert calls.limits == [(resource.RLIMIT_NPROC, (applied, applied))]
 
 
 def test_lock_down_locks_google_credentials_and_the_git_config(tmp_path: Path) -> None:
