@@ -42,7 +42,7 @@ def cli(argv: list[str]) -> int:
             shutil.rmtree(scratch, ignore_errors=True)
         print("\n".join(failures) if failures else "isolation: ok")
         return 1 if failures else 0
-    if argv[:1] and argv[0].startswith("--") and argv[0] not in SUPPORTED_FLAGS:
+    if argv and argv[0].startswith("--") and argv[0] not in SUPPORTED_FLAGS:
         print(USAGE, file=sys.stderr)
         return 2
     env = env_from(os.environ)

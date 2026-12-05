@@ -46,7 +46,8 @@ def _checkout_refusal(run: RunContext, default: str) -> BuildRefused | None:
             tip = git.run("rev-parse", "--verify", "--quiet", "--end-of-options", ref).strip()
         except GitError:
             # A pull request's own checkout fetches only its merge ref: fail closed.
-            tip = None
+            # Only tested for truth below, so "" and None behave the same.
+            tip = None  # pragma: no mutate
     finally:
         shutil.rmtree(home, ignore_errors=True)
     if tip == head:
@@ -64,7 +65,8 @@ def _head_refusal(
     """Why `ai-fix` must not push to the pull request's head branch, if it must not."""
     lang, label = run.cfg.persona.language, run.trigger_label
     head = pull.head_ref
-    why = ""
+    # Only tested for truth below, so "" and None behave the same.
+    why = ""  # pragma: no mutate
     if head == default:
         why = "the default branch"
     elif head == EVIDENCE_BRANCH:
