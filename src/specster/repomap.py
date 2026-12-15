@@ -3,8 +3,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from tree_sitter import Node
-from tree_sitter_language_pack import get_parser
+from tree_sitter import Node, Parser
+from tree_sitter_language_pack import get_language
 
 from specster.workspace import Workspace
 
@@ -89,7 +89,7 @@ def symbols_for(path: str, source: bytes) -> list[str]:
     lang = EXT_LANG.get(PurePosixPath(path).suffix)
     if lang is None:
         return []
-    tree = get_parser(lang).parse(source)
+    tree = Parser(get_language(lang)).parse(source)
     out: list[str] = []
     _walk(tree.root_node.children, source, 0, out)
     return out
