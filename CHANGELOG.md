@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/Endika/specster/compare/specster-v1.0.1...specster-v1.0.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **repomap:** build parsers from get_language for tree-sitter-language-pack 2 ([c2f774a](https://github.com/Endika/specster/commit/c2f774a8ec7a1f69738cb503d088926b38cf5eaa))
+
 ## [1.0.1](https://github.com/Endika/specster/compare/specster-v1.0.0...specster-v1.0.1) (2026-12-05)
 
 
