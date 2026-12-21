@@ -44,7 +44,8 @@ def questions_outcome(n: int) -> AgentOutcome:
 
 
 def case(**overrides: Any) -> Case:
-    return Case(**({"id": "c", "title": "t", "body": "b", "expect": "spec"} | overrides))
+    fields: dict[str, Any] = {"id": "c", "title": "t", "body": "b", "expect": "spec"}
+    return Case(**(fields | overrides))
 
 
 def oks(checks: list[Check]) -> dict[str, bool]:

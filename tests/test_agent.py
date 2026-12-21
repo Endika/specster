@@ -87,7 +87,7 @@ def test_explores_then_submits_a_spec_with_normalized_plan(tmp_path: Path) -> No
 
 def test_invalid_submission_gets_one_retry_with_the_error(tmp_path: Path) -> None:
     ws, skills = setup(tmp_path)
-    bad = SPEC | {"tasks": []}
+    bad: dict[str, Any] = SPEC | {"tasks": []}
     model = ScriptedModel(
         [[ToolCall("1", "submit_spec", bad)], [ToolCall("2", "submit_spec", SPEC)]]
     )
@@ -114,7 +114,7 @@ def test_a_spec_with_lists_sent_as_dash_text_is_accepted_first_time(tmp_path: Pa
 
 def test_two_invalid_submissions_fail(tmp_path: Path) -> None:
     ws, skills = setup(tmp_path)
-    bad = SPEC | {"tasks": []}
+    bad: dict[str, Any] = SPEC | {"tasks": []}
     model = ScriptedModel(
         [[ToolCall("1", "submit_spec", bad)], [ToolCall("2", "submit_spec", bad)]]
     )
