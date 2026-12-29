@@ -15,5 +15,5 @@ jobs:
     uses: Endika/.github/.github/workflows/python-ci.yml@v1
     with:
       python-version: "3.12"
-      python-versions: '["3.12", "3.13", "3.14"]'
+      python-versions: '["3.12", "3.13", "3.14", "3.15"]'
       mutation-shards: 20
